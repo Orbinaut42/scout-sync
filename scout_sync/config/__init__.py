@@ -48,6 +48,19 @@ class Config:
             config_parser['CALDAV']['password'] = os.getenv(
                 'CALDAV_PASSWORD', default='')
 
+        if not config_parser.has_section('DATABASE'):
+            config_parser.add_section('DATABASE')
+
+        for key, default in (
+                ('host', 'localhost'),
+                ('port', '3306'),
+                ('user', ''),
+                ('password', ''),
+                ('name', '')):
+            if not config_parser.get('DATABASE', key, fallback=None):
+                config_parser['DATABASE'][key] = os.getenv(
+                    f'DATABASE_{key.upper()}', default=default)
+
         self._config_parser = config_parser
         self._config_dir = os.path.dirname(config_path)
 
@@ -70,10 +83,6 @@ class Config:
     @property
     def schedule_request_timeout(self):
         return self._config_parser.getint('COMMON', 'schedule_request_timeout')
-
-    @property
-    def web_cache_file(self):
-        return self._config_parser.get('COMMON', 'web_cache_file')
 
     @property
     def submit_pw(self):
@@ -118,6 +127,26 @@ class Config:
     @property
     def caldav_password(self):
         return self._config_parser.get('CALDAV', 'password', fallback=None)
+
+    @property
+    def database_host(self):
+        return self._config_parser.get('DATABASE', 'host')
+
+    @property
+    def database_port(self):
+        return self._config_parser.getint('DATABASE', 'port')
+
+    @property
+    def database_user(self):
+        return self._config_parser.get('DATABASE', 'user')
+
+    @property
+    def database_password(self):
+        return self._config_parser.get('DATABASE', 'password')
+
+    @property
+    def database_name(self):
+        return self._config_parser.get('DATABASE', 'name')
 
     @property
     def schedule_leagues_file(self):

@@ -66,14 +66,21 @@ class GoogleCalendarAPI(_GoogleAPI):
         self._service.events().list(calendarId=self._resource_id).execute()
 
     def _get_all_events(self):
-        """Returns al list of all events in the calendar"""
+        """Returns al list of all events in the calendar, reading all result pages"""
 
-        events = self._service.events().list(
-            calendarId=self._resource_id,
-            singleEvents=True,
-            orderBy='startTime').execute()
+        events = []
+        page_token = None
+        while True:
+            response = self._service.events().list(
+                calendarId=self._resource_id,
+                singleEvents=True,
+                orderBy='startTime',
+                pageToken=page_token).execute()
 
-        return events.get('items', [])
+            events.extend(response.get('items', []))
+            page_token = response.get('nextPageToken')
+            if not page_token:
+                return events
 
     def _get_single_event(self, id):
         """Returns the specified event"""

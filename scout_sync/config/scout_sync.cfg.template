@@ -11,9 +11,6 @@ port = 8000
 # timeout for requests to the schedules API
 schedule_request_timeout = 20
 
-# events cache file name
-web_cache_file = events.json.cache
-
 # CSV file with the leagues to read from the DBB schedule, relative to the config directory
 schedule_leagues_file = schedule_leagues.csv
 
@@ -42,6 +39,16 @@ calendar_name =
 username =
 # Password for CalDAV authentication
 password =
+
+[DATABASE]
+# MariaDB database storing the events, the tables are created on the first connection
+# empty values are read from the environment variables DATABASE_HOST (default: localhost),
+# DATABASE_PORT (default: 3306), DATABASE_USER, DATABASE_PASSWORD and DATABASE_NAME
+host =
+port =
+user =
+password =
+name =
 
 [SCAN_LEAGUES]
 # DBB league list request parameters (JSON values) used for all teams

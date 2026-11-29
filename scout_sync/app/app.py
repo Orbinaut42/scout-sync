@@ -6,7 +6,7 @@ import arrow
 from flask import Flask, request, make_response, render_template
 from apscheduler.schedulers.background import BackgroundScheduler
 from ..config import config
-from ..sync import sync, Event, WebCacheHandler
+from ..sync import sync, Event, DatabaseHandler
 from ..scan_leagues import update_schedule_leagues
 
 logging.basicConfig(
@@ -66,8 +66,18 @@ def template_context(events=None, feedback=None):
         'feedback': feedback}
 
 
-def _cached_events():
-    return WebCacheHandler(config.web_cache_file).list_events()
+def _stored_events():
+    """Return the events from the database and the feedback for a failed database request"""
+
+    try:
+        with DatabaseHandler() as db_hdl:
+            return db_hdl.list_events(), None
+
+    except Exception as e:
+        logging.exception(e)
+        return [], {
+            'kind': 'error',
+            'message': 'Die Spieltermine konnten nicht geladen werden.'}
 
 
 @_app.route('/')
@@ -91,16 +101,15 @@ def _events():
     """Return the read-only event table fragment."""
 
     logging.info(f'Events fragment request from {request.access_route[0]}')
-    cached_events = _cached_events()
-    feedback = (
-        {
-            'kind': 'empty-cache',
+    stored_events, feedback = _stored_events()
+    if feedback is None and not stored_events:
+        feedback = {
+            'kind': 'empty',
             'message': 'Es sind noch keine Spieltermine verfügbar.'}
-        if cached_events is None
-        else None)
+
     return render_template(
         'fragments/event_table.html',
-        **template_context(cached_events, feedback))
+        **template_context(stored_events, feedback))
 
 
 @_app.get('/list/edit')
@@ -110,7 +119,7 @@ def _edit():
     logging.info(f'Editor fragment request from {request.access_route[0]}')
     return render_template(
         'fragments/event_editor.html',
-        **template_context(_cached_events()))
+        **template_context(*_stored_events()))
 
 
 @_app.get('/list/edit/row')
@@ -258,42 +267,56 @@ def _edit_submit():
 
     try:
         patches = parse_patches()
-        cached_events = _cached_events() or []
-        current_events = {event.id: event for event in cached_events}
+        with DatabaseHandler() as db_hdl, db_hdl.transaction():
+            stored_events = db_hdl.list_events(for_update=True)
+            current_events = {event.id: event for event in stored_events}
 
-        working_events = dict(current_events)
-        working_order = [event.id for event in cached_events]
+            working_events = dict(current_events)
+            working_order = [event.id for event in stored_events]
 
-        for event_id, patch in patches.items():
-            operation = patch['operation']
-            fields = patch['fields']
+            for event_id, patch in patches.items():
+                operation = patch['operation']
+                fields = patch['fields']
 
-            if operation == 'update':
-                if event_id not in current_events:
-                    raise _EditConflictError(
-                        'Ein Spiel wurde inzwischen gelöscht. '
-                        'Bitte lade die Bearbeitungsansicht neu.')
+                if operation == 'update':
+                    if event_id not in current_events:
+                        raise _EditConflictError(
+                            'Ein Spiel wurde inzwischen gelöscht. '
+                            'Bitte lade die Bearbeitungsansicht neu.')
 
-                current_event = current_events[event_id]
-                validate_existing_event(current_event, fields)
-                working_events[event_id] = update_event(current_event, fields)
+                    current_event = current_events[event_id]
+                    validate_existing_event(current_event, fields)
+                    working_events[event_id] = update_event(current_event, fields)
 
-            elif operation == 'create':
-                new_event = create_event(event_id, fields)
-                working_events[event_id] = new_event
-                working_order.append(event_id)
+                elif operation == 'create':
+                    new_event = create_event(event_id, fields)
+                    working_events[event_id] = new_event
+                    working_order.append(event_id)
 
-            else:  # delete
-                if event_id not in current_events:
-                    continue
+                else:  # delete
+                    if event_id not in current_events:
+                        continue
 
-                validate_deletable_event(current_events[event_id])
-                working_events.pop(event_id)
-                working_order.remove(event_id)
+                    validate_deletable_event(current_events[event_id])
+                    working_events.pop(event_id)
+                    working_order.remove(event_id)
 
-        event_list = [working_events[event_id] for event_id in working_order]
-        changed = [event.as_json() for event in cached_events] != [
-            event.as_json() for event in event_list]
+            event_list = [working_events[event_id] for event_id in working_order]
+            added_events = [
+                event for event in event_list
+                if event.id not in current_events]
+            updated_events = [
+                event for event in event_list
+                if event.id in current_events and
+                event.as_json() != current_events[event.id].as_json()]
+            deleted_events = [
+                event for event in stored_events
+                if event.id not in working_events]
+
+            db_hdl.add_events(added_events)
+            db_hdl.update_events(updated_events)
+            db_hdl.delete_events(deleted_events)
+            changed = bool(added_events or updated_events or deleted_events)
 
     except _EditConflictError as e:
         logging.warning(str(e))
@@ -304,11 +327,10 @@ def _edit_submit():
         return editor_feedback('validation', 'Fehler beim Speichern der Spieltermine.')
 
     if changed:
-        WebCacheHandler(config.web_cache_file).store_events(event_list)
-        logging.info('Events cache updated from webpage.')
+        logging.info('Events updated from webpage.')
 
         if _scheduler is not None:
-            _scheduler.add_job(sync, kwargs={'source': 'cache'})
+            _scheduler.add_job(sync, kwargs={'source': 'database'})
 
     feedback = {
         'kind': 'success',
