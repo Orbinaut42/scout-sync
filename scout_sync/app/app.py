@@ -21,6 +21,7 @@ sys.excepthook = lambda exc_type, exc_value, exc_traceback: logging.exception(
     exc_type.__name__, exc_info=(exc_type, exc_value, exc_traceback))
 
 _scheduler = None
+_CALENDAR_RETRY_MINUTES = 5
 _app = Flask(
     'scout_sync',
     template_folder='app/templates',
@@ -30,6 +31,30 @@ _app = Flask(
 
 class _EditConflictError(ValueError):
     pass
+
+
+def _sync_job(source):
+    """Run a sync from the scheduler. If the sync fails or the calendar could not be
+    updated completely, a calendar-only sync is scheduled in _CALENDAR_RETRY_MINUTES."""
+
+    try:
+        calendar_updated = sync(source)
+
+    except Exception as e:
+        logging.exception(e)
+        calendar_updated = False
+
+    if not calendar_updated and _scheduler is not None:
+        logging.warning(
+            f'Calendar sync is repeated in {_CALENDAR_RETRY_MINUTES} minutes')
+        _scheduler.add_job(
+            _sync_job,
+            'date',
+            kwargs={'source': 'database'},
+            run_date=arrow.now().shift(minutes=_CALENDAR_RETRY_MINUTES).datetime,
+            id='calendar-retry',
+            replace_existing=True,
+            misfire_grace_time=None)
 
 
 def template_context(events=None, feedback=None):
@@ -330,7 +355,7 @@ def _edit_submit():
         logging.info('Events updated from webpage.')
 
         if _scheduler is not None:
-            _scheduler.add_job(sync, kwargs={'source': 'database'})
+            _scheduler.add_job(_sync_job, kwargs={'source': 'database'})
 
     feedback = {
         'kind': 'success',
@@ -360,7 +385,7 @@ def app_startup():
 
         print(f'Scheduling sync job every {interval} minutes.')
         _scheduler.add_job(
-            sync,
+            _sync_job,
             'interval',
             kwargs={'source': 'schedule'},
             minutes=interval,

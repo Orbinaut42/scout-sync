@@ -4,7 +4,7 @@
 
 - The application has two main tasks: keeping game events up to date with a online database ("DBB schedule") and allowing users ("scouters") to assign themselves or others to these games.
 - The events are stored in a MariaDB database, which is the source of truth for all event data. It is updated periodically from the DBB schedule, from the UI and from invitations declined in the calendar (the scouter is removed from the event).
-- The calendar is only used for sending invitations. Each sync pushes the differences between the database and the calendar; if the calendar is not available, only the database is updated and the calendar catches up with the next sync.
+- The calendar is only used for sending invitations. Each sync pushes the differences between the database and the calendar; if the calendar is not available, only the database is updated. `sync()` returns whether the calendar was updated without errors; when a scheduled sync fails or returns False, the app (`_sync_job` in [scout_sync/app/app.py](scout_sync/app/app.py)) repeats a calendar-only sync every 5 minutes until it succeeds.
 - The result of the calls to the online database API may be unreliable, so careful validation is neccessary to avoid incorrect deletion of events.
 - The UI displays the list of games and also allows editing and manually adding games
 - For games from the DBB schedule only assigning scouters is allowed, for manually created games all properties can be edited.

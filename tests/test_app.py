@@ -1,5 +1,8 @@
+import logging
 import re
 
+import arrow
+import pytest
 from werkzeug.datastructures import MultiDict
 
 import scout_sync.app.app as app_module
@@ -183,7 +186,7 @@ def test_submit_creates_event_and_enqueues_once(app_env):
     assert saved[0]['id'] == 'manual-submit'
     assert saved[0]['scouters'] == ['Alice']
     assert len(app_env['scheduler'].jobs) == 1
-    assert app_env['scheduler'].jobs[0][0] == (app_module.sync,)
+    assert app_env['scheduler'].jobs[0][0] == (app_module._sync_job,)
     assert app_env['scheduler'].jobs[0][1] == {'kwargs': {'source': 'database'}}
 
 
@@ -464,7 +467,7 @@ def test_app_startup_schedules_sync_and_league_scan_jobs(app_env, monkeypatch):
     app_module.app_startup()
 
     jobs = {kwargs['id']: (args, kwargs) for args, kwargs in app_env['scheduler'].jobs}
-    assert jobs['schedule-sync'][0] == (app_module.sync, 'interval')
+    assert jobs['schedule-sync'][0] == (app_module._sync_job, 'interval')
     assert jobs['schedule-sync'][1]['minutes'] == 60
     assert jobs['scan-leagues'][0] == (
         app_module.update_schedule_leagues, 'interval')
@@ -518,3 +521,50 @@ def test_scouter_patch_keeps_invitation_state_of_unchanged_scouters(app_env):
 
     assert app_env['database'].events['dbb-early'].scouters == ['Alice', 'Bob']
     assert app_env['database'].invited['dbb-early'] == {'Alice': True, 'Bob': False}
+
+
+def test_sync_job_without_errors_schedules_no_retry(app_env, monkeypatch):
+    sources = []
+    monkeypatch.setattr(app_module, 'sync', lambda source: sources.append(source) or True)
+
+    app_module._sync_job('schedule')
+
+    assert sources == ['schedule']
+    assert app_env['scheduler'].jobs == []
+
+
+@pytest.mark.parametrize('result', [False, RuntimeError('database not available')])
+def test_failed_sync_job_schedules_calendar_retry(app_env, monkeypatch, caplog, result):
+    def failing_sync(source):
+        if isinstance(result, Exception):
+            raise result
+
+        return result
+
+    monkeypatch.setattr(app_module, 'sync', failing_sync)
+    before = arrow.now()
+
+    with caplog.at_level(logging.WARNING):
+        app_module._sync_job('schedule')
+
+    (args, kwargs), = app_env['scheduler'].jobs
+    assert args == (app_module._sync_job, 'date')
+    assert kwargs['kwargs'] == {'source': 'database'}
+    assert kwargs['id'] == 'calendar-retry'
+    assert kwargs['replace_existing'] is True
+    assert kwargs['misfire_grace_time'] is None
+    assert before.shift(minutes=5) <= arrow.get(kwargs['run_date']) <= arrow.now().shift(minutes=5)
+    assert 'Calendar sync is repeated in 5 minutes' in caplog.text
+
+
+def test_calendar_retry_repeats_until_sync_succeeds(app_env, monkeypatch):
+    results = iter([False, False, True])
+    monkeypatch.setattr(app_module, 'sync', lambda source: next(results))
+
+    app_module._sync_job('database')
+    for _ in range(2):
+        args, kwargs = app_env['scheduler'].jobs[-1]
+        args[0](**kwargs['kwargs'])
+
+    assert len(app_env['scheduler'].jobs) == 2
+    assert all(kwargs['id'] == 'calendar-retry' for _, kwargs in app_env['scheduler'].jobs)

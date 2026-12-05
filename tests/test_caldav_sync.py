@@ -450,7 +450,7 @@ def test_sync_skips_when_schedule_leagues_file_missing(monkeypatch, tmp_path, ca
     monkeypatch.setattr(sync_module, 'CalendarHandler', fail)
 
     with caplog.at_level(logging.WARNING):
-        sync_module.sync('schedule')
+        assert sync_module.sync('schedule') is False
 
     assert 'Skipping sync' in caplog.text
 
@@ -489,6 +489,10 @@ def test_update_events_skips_rejected_event(scouter_maps, monkeypatch, caplog):
     assert first.get_vobject_instance().vevent.summary.value == 'Scouting BBL'
     assert second.get_vobject_instance().vevent.summary.value == 'Scouting ProA'
     assert handler.list_events() is not None
+    assert handler.failed is True
+
+    assert handler.connect() is True
+    assert handler.failed is False
 
 
 def test_connection_error_disconnects_handler(scouter_maps, monkeypatch, caplog):
@@ -511,6 +515,7 @@ def test_connection_error_disconnects_handler(scouter_maps, monkeypatch, caplog)
     assert first.deleted is False
     assert caplog.text.count('Connection to CalDAV calendar Scouting lost') == 1
     assert handler.list_events() is None
+    assert handler.failed is True
 
 
 API_URL = 'https://www.basketball-bund.net/rest'
@@ -705,7 +710,7 @@ def test_schedule_sync_updates_database_and_calendar(sync_env):
         dbb_match(14),
         dbb_match(15, abgesagt=True)])
 
-    sync_module.sync('schedule')
+    assert sync_module.sync('schedule') is True
 
     stored = {ev.id: ev for ev in db.handler().list_events()}
     assert set(stored) == {'2030_100_12', '2030_100_14', 'manual-1'}
@@ -746,14 +751,14 @@ def test_sync_without_calendar_updates_database_and_catches_up_later(sync_env, c
     sync_env.responses = dbb_responses([dbb_match(12)])
 
     with caplog.at_level(logging.WARNING):
-        sync_module.sync('schedule')
+        assert sync_module.sync('schedule') is False
 
     assert set(db.events) == {'2030_100_12'}
     assert 'calendar update is postponed' in caplog.text
     assert sync_env.calendar.added == []
 
     sync_env.calendar_available = True
-    sync_module.sync('database')
+    assert sync_module.sync('database') is True
 
     assert set(calendar_events(sync_env.calendar)) == {'2030_100_12'}
 
@@ -805,7 +810,7 @@ def test_failed_calendar_update_is_retried_with_next_sync(sync_env, caplog):
     sync_env.calendar.error = OSError('connection timed out')
 
     with caplog.at_level(logging.ERROR):
-        sync_module.sync('database')
+        assert sync_module.sync('database') is False
 
     assert 'Connection to CalDAV calendar Scouting lost' in caplog.text
     assert all(r.save_calls == [] for r in resources)
@@ -814,7 +819,7 @@ def test_failed_calendar_update_is_retried_with_next_sync(sync_env, caplog):
         '2030_100_13': {'Alice': False}}
 
     sync_env.calendar.error = None
-    sync_module.sync('database')
+    assert sync_module.sync('database') is True
 
     assert all(len(r.save_calls) == 1 for r in resources)
     assert db.invited == {
@@ -825,6 +830,47 @@ def test_failed_calendar_update_is_retried_with_next_sync(sync_env, caplog):
         for ev_id, ev in calendar_events(sync_env.calendar).items()} == {
         '2030_100_12': ['Alice'],
         '2030_100_13': ['Alice']}
+
+
+def test_sync_reports_rejected_calendar_update(sync_env):
+    def reject(*args, **kwargs):
+        raise RuntimeError('412 precondition failed')
+
+    db = sync_env.database
+    db.handler().add_events([dbb_event(12), dbb_event(13)])
+    resources = seed_calendar(sync_env.calendar, db.handler().list_events())
+    resources[0].save = reject
+    assigned = db.handler().list_events()
+    for ev in assigned:
+        ev.scouters = ['Alice']
+    db.handler().update_events(assigned)
+
+    assert sync_module.sync('database') is False
+
+    assert resources[1].save_calls != []
+    assert db.invited == {
+        '2030_100_12': {'Alice': False},
+        '2030_100_13': {'Alice': True}}
+
+
+def test_google_handler_sets_failed_for_rejected_event(scouter_maps):
+    class FakeRequest:
+        def execute(self):
+            raise RuntimeError('403 forbidden')
+
+    class FakeEvents:
+        def insert(self, **kwargs):
+            return FakeRequest()
+
+    class FakeService:
+        def events(self):
+            return FakeEvents()
+
+    handler = sync_module.CalendarHandler('calendar-id')
+    handler._service = FakeService()
+
+    assert handler.add_events([future_event()]) == []
+    assert handler.failed is True
 
 
 def test_google_calendar_lists_all_result_pages(scouter_maps):

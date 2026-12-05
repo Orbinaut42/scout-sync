@@ -375,13 +375,18 @@ class Event:
 
 
 class CalendarHandler(GoogleCalendarAPI):
-    """Manages the communication with the Google Calendar API"""
+    """Manages the communication with the Google Calendar API
+    Failed calendar operations are logged and skipped, failed is set if an operation
+    failed since the last connect."""
 
     def __init__(self, calendar_id):
         super().__init__(calendar_id, config.timezone)
         self._ids = None
+        self.failed = False
 
     def connect(self):
+        self.failed = False
+
         try:
             self._connect_to_service()
 
@@ -411,6 +416,7 @@ class CalendarHandler(GoogleCalendarAPI):
 
             except Exception as e:
                 logging.error(f"Can not add event to calendar {ev}: {e}")
+                self.failed = True
                 continue
 
             added.append(ev)
@@ -437,6 +443,7 @@ class CalendarHandler(GoogleCalendarAPI):
 
             except Exception as e:
                 logging.error(f"Can not update event in calendar {ev}: {e}")
+                self.failed = True
                 continue
 
             updated.append(ev)
@@ -462,6 +469,7 @@ class CalendarHandler(GoogleCalendarAPI):
 
             except Exception as e:
                 logging.error(f"Can not delete event in calendar {ev}: {e}")
+                self.failed = True
                 continue
 
             logging.info(f"Deleted event in calendar:\n\t\t{old_ev}")
@@ -493,17 +501,20 @@ class CalendarHandler(GoogleCalendarAPI):
 
 class CalDavHandler():
     """Manages the communication with a CalDAV API
-    Failed calendar operations are logged and skipped. A connection error (OSError)
-    disconnects the handler, so the remaining operations are skipped as well."""
+    Failed calendar operations are logged and skipped, failed is set if an operation
+    failed since the last connect. A connection error (OSError) disconnects the handler,
+    so the remaining operations are skipped as well."""
 
     def __init__(self, calendar_name):
         self._calendar_name = calendar_name
         self._calendar = None
         self._resources = None
+        self.failed = False
 
     def connect(self):
         self._calendar = None
         self._resources = None
+        self.failed = False
 
         try:
             calendar = get_calendar(
@@ -561,6 +572,7 @@ class CalDavHandler():
 
             except Exception as e:
                 logging.error(f"Can not add event to calendar {ev}: {e}")
+                self.failed = True
                 continue
 
             self._resources[ev.id] = resource
@@ -601,6 +613,7 @@ class CalDavHandler():
 
             except Exception as e:
                 logging.error(f"Can not update event in calendar {ev}: {e}")
+                self.failed = True
                 continue
 
             updated.append(ev)
@@ -632,6 +645,7 @@ class CalDavHandler():
 
             except Exception as e:
                 logging.error(f"Can not delete event in calendar {ev}: {e}")
+                self.failed = True
                 continue
 
             logging.info(f"Deleted event in calendar:\n\t\t{old_ev}")
@@ -662,6 +676,7 @@ class CalDavHandler():
             f"Connection to CalDAV calendar {self._calendar_name} lost: {error}")
         self._calendar = None
         self._resources = None
+        self.failed = True
 
     @staticmethod
     def _should_notify(*datetimes):
@@ -1080,7 +1095,9 @@ def sync(source):
     valid sources are 'schedule' (DBB schedule) and 'database' (calendar only).
     The scouters who declined their invitation in the calendar are removed from the
     database events. If the calendar is not available, only the database is updated.
-    The first sync imports the events from the calendar into the database."""
+    The first sync imports the events from the calendar into the database.
+    Returns True if the calendar was updated without errors, False if the sync was
+    skipped or the calendar could not be updated completely."""
 
     start_time = time.time()
     logging.info(f"Starting sync from {source}")
@@ -1094,12 +1111,12 @@ def sync(source):
             logging.warning(
                 f"Skipping sync: schedule leagues file "
                 f"{config.schedule_leagues_file} not found")
-            return
+            return False
 
     with DatabaseHandler() as db_hdl:
         if not db_hdl.lock_sync():
             logging.warning('Skipping sync: another sync is still running')
-            return
+            return False
 
         if config.calendar_backend == 'caldav':
             calendar_hdl = CalDavHandler(config.caldav_calendar_name)
@@ -1160,9 +1177,8 @@ def sync(source):
 
         calendar_events = calendar_hdl.list_events() if calendar_hdl.connect() else None
         if calendar_events is None:
-            logging.warning(
-                'Calendar not available: the calendar update is postponed to the next sync')
-            return
+            logging.warning('Calendar not available: the calendar update is postponed')
+            return False
 
         calendar_events = {e.id: e for e in calendar_events}
         db_events = {e.id: e for e in db_hdl.list_events()}
@@ -1208,4 +1224,4 @@ def sync(source):
     end_time = time.time()
     logging.info(f"Sync finished ({(end_time-start_time):.0f}s)")
 
-    return
+    return not calendar_hdl.failed
