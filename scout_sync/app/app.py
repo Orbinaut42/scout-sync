@@ -4,6 +4,7 @@ import re
 from uuid import uuid4
 import arrow
 from flask import Flask, request, make_response, render_template
+from werkzeug.security import check_password_hash
 from apscheduler.schedulers.background import BackgroundScheduler
 from ..config import config
 from ..sync import sync, Event, DatabaseHandler
@@ -21,7 +22,6 @@ sys.excepthook = lambda exc_type, exc_value, exc_traceback: logging.exception(
     exc_type.__name__, exc_info=(exc_type, exc_value, exc_traceback))
 
 _scheduler = None
-_CALENDAR_RETRY_MINUTES = 5
 _app = Flask(
     'scout_sync',
     template_folder='app/templates',
@@ -35,7 +35,8 @@ class _EditConflictError(ValueError):
 
 def _sync_job(source):
     """Run a sync from the scheduler. If the sync fails or the calendar could not be
-    updated completely, a calendar-only sync is scheduled in _CALENDAR_RETRY_MINUTES."""
+    updated completely, a calendar-only sync is scheduled in
+    config.calendar_retry_interval minutes."""
 
     try:
         calendar_updated = sync(source)
@@ -45,19 +46,22 @@ def _sync_job(source):
         calendar_updated = False
 
     if not calendar_updated and _scheduler is not None:
-        logging.warning(
-            f'Calendar sync is repeated in {_CALENDAR_RETRY_MINUTES} minutes')
+        retry_interval = config.calendar_retry_interval
+        logging.warning(f'Calendar sync is repeated in {retry_interval} minutes')
         _scheduler.add_job(
             _sync_job,
             'date',
             kwargs={'source': 'database'},
-            run_date=arrow.now().shift(minutes=_CALENDAR_RETRY_MINUTES).datetime,
+            run_date=arrow.now().shift(minutes=retry_interval).datetime,
             id='calendar-retry',
             replace_existing=True,
             misfire_grace_time=None)
 
 
-def template_context(events=None, feedback=None):
+def template_context(settings=None, scouters=None, events=None, feedback=None):
+    """Return the template variables, the scouter names are the active scouters and the
+    scouters assigned to the events"""
+
     def format_datetime(value):
         if value is None:
             return {
@@ -82,27 +86,34 @@ def template_context(events=None, feedback=None):
             else float('inf')))
 
     return {
-        'title': config.title,
+        'title': (settings or {}).get('title') or '',
         'events': sorted_events,
-        'names': sorted(config.emails.keys()),
+        'names': sorted(
+            {scouter['name'] for scouter in scouters or [] if scouter['active']} |
+            {name for event in sorted_events for name in event.scouters or []}),
         'timezone': config.timezone,
         'current_time': arrow.now(config.timezone),
         'format_datetime': format_datetime,
         'feedback': feedback}
 
 
-def _stored_events():
-    """Return the events from the database and the feedback for a failed database request"""
+def _stored_data():
+    """Return the settings, scouters and events from the database, or the feedback for a
+    failed database request, as keyword arguments for template_context"""
 
     try:
         with DatabaseHandler() as db_hdl:
-            return db_hdl.list_events(), None
+            return {
+                'settings': db_hdl.get_settings(),
+                'scouters': db_hdl.list_scouters(),
+                'events': db_hdl.list_events()}
 
     except Exception as e:
         logging.exception(e)
-        return [], {
-            'kind': 'error',
-            'message': 'Die Spieltermine konnten nicht geladen werden.'}
+        return {
+            'feedback': {
+                'kind': 'error',
+                'message': 'Die Spieltermine konnten nicht geladen werden.'}}
 
 
 @_app.route('/')
@@ -118,7 +129,10 @@ def _list():
     Returns a empty shell for the events"""
 
     logging.info(f'List request from {request.access_route[0]}')
-    return render_template('base.html', **template_context())
+    stored_data = _stored_data()
+    return render_template(
+        'base.html',
+        **template_context(settings=stored_data.get('settings')))
 
 
 @_app.get('/list/events')
@@ -126,15 +140,15 @@ def _events():
     """Return the read-only event table fragment."""
 
     logging.info(f'Events fragment request from {request.access_route[0]}')
-    stored_events, feedback = _stored_events()
-    if feedback is None and not stored_events:
-        feedback = {
+    stored_data = _stored_data()
+    if 'feedback' not in stored_data and not stored_data['events']:
+        stored_data['feedback'] = {
             'kind': 'empty',
             'message': 'Es sind noch keine Spieltermine verfügbar.'}
 
     return render_template(
         'fragments/event_table.html',
-        **template_context(stored_events, feedback))
+        **template_context(**stored_data))
 
 
 @_app.get('/list/edit')
@@ -144,7 +158,7 @@ def _edit():
     logging.info(f'Editor fragment request from {request.access_route[0]}')
     return render_template(
         'fragments/event_editor.html',
-        **template_context(*_stored_events()))
+        **template_context(**_stored_data()))
 
 
 @_app.get('/list/edit/row')
@@ -153,11 +167,12 @@ def _edit_row():
 
     logging.info(f'New event row request from {request.access_route[0]}')
     event = Event(id=f'manual-{uuid4().hex}', datetime=None, scouters=[])
+    stored_data = _stored_data()
     return render_template(
         'fragments/event_row.html',
         event=event,
         new_event=True,
-        **template_context([]))
+        **template_context(scouters=stored_data.get('scouters')))
 
 
 @_app.post('/list/edit')
@@ -173,10 +188,6 @@ def _edit_submit():
         response.headers['HX-Retarget'] = '#toastContainer'
         response.headers['HX-Reswap'] = 'outerHTML'
         return response
-
-    pw = config.submit_pw
-    if pw == '' or pw != request.form.get('password'):
-        return editor_feedback('password', 'Passwort falsch.')
 
     def parse_patches():
         """Parse and validate event patches from the submitted form."""
@@ -291,57 +302,65 @@ def _edit_submit():
                 'Spiele aus dem Spielplan dürfen nicht gelöscht werden.')
 
     try:
-        patches = parse_patches()
-        with DatabaseHandler() as db_hdl, db_hdl.transaction():
-            stored_events = db_hdl.list_events(for_update=True)
-            current_events = {event.id: event for event in stored_events}
+        with DatabaseHandler() as db_hdl:
+            settings = db_hdl.get_settings()
+            if not check_password_hash(
+                    settings.get('submit_pw') or '', request.form.get('password', '')):
+                return editor_feedback('password', 'Passwort falsch.')
 
-            working_events = dict(current_events)
-            working_order = [event.id for event in stored_events]
+            scouters = db_hdl.list_scouters()
+            Event.set_scouters(scouters)
+            patches = parse_patches()
+            with db_hdl.transaction():
+                stored_events = db_hdl.list_events(for_update=True)
+                current_events = {event.id: event for event in stored_events}
 
-            for event_id, patch in patches.items():
-                operation = patch['operation']
-                fields = patch['fields']
+                working_events = dict(current_events)
+                working_order = [event.id for event in stored_events]
 
-                if operation == 'update':
-                    if event_id not in current_events:
-                        raise _EditConflictError(
-                            'Ein Spiel wurde inzwischen gelöscht. '
-                            'Bitte lade die Bearbeitungsansicht neu.')
+                for event_id, patch in patches.items():
+                    operation = patch['operation']
+                    fields = patch['fields']
 
-                    current_event = current_events[event_id]
-                    validate_existing_event(current_event, fields)
-                    working_events[event_id] = update_event(current_event, fields)
+                    if operation == 'update':
+                        if event_id not in current_events:
+                            raise _EditConflictError(
+                                'Ein Spiel wurde inzwischen gelöscht. '
+                                'Bitte lade die Bearbeitungsansicht neu.')
 
-                elif operation == 'create':
-                    new_event = create_event(event_id, fields)
-                    working_events[event_id] = new_event
-                    working_order.append(event_id)
+                        current_event = current_events[event_id]
+                        validate_existing_event(current_event, fields)
+                        working_events[event_id] = update_event(current_event, fields)
 
-                else:  # delete
-                    if event_id not in current_events:
-                        continue
+                    elif operation == 'create':
+                        new_event = create_event(event_id, fields)
+                        working_events[event_id] = new_event
+                        working_order.append(event_id)
 
-                    validate_deletable_event(current_events[event_id])
-                    working_events.pop(event_id)
-                    working_order.remove(event_id)
+                    else:  # delete
+                        if event_id not in current_events:
+                            continue
 
-            event_list = [working_events[event_id] for event_id in working_order]
-            added_events = [
-                event for event in event_list
-                if event.id not in current_events]
-            updated_events = [
-                event for event in event_list
-                if event.id in current_events and
-                event.as_json() != current_events[event.id].as_json()]
-            deleted_events = [
-                event for event in stored_events
-                if event.id not in working_events]
+                        validate_deletable_event(current_events[event_id])
+                        working_events.pop(event_id)
+                        working_order.remove(event_id)
 
-            db_hdl.add_events(added_events)
-            db_hdl.update_events(updated_events)
-            db_hdl.delete_events(deleted_events)
-            changed = bool(added_events or updated_events or deleted_events)
+                event_list = [working_events[event_id] for event_id in working_order]
+                added_events = [
+                    event for event in event_list
+                    if event.id not in current_events]
+                updated_events = [
+                    event for event in event_list
+                    if event.id in current_events and
+                    event.as_json() != current_events[event.id].as_json()]
+                deleted_events = [
+                    event for event in stored_events
+                    if event.id not in working_events]
+
+                db_hdl.add_events(added_events)
+                db_hdl.update_events(updated_events)
+                db_hdl.delete_events(deleted_events)
+                changed = bool(added_events or updated_events or deleted_events)
 
     except _EditConflictError as e:
         logging.warning(str(e))
@@ -365,7 +384,7 @@ def _edit_submit():
             'Es wurden keine Änderungen vorgenommen.')}
     response = make_response(render_template(
         'fragments/event_table.html',
-        **template_context(event_list, feedback)))
+        **template_context(settings, scouters, event_list, feedback)))
     response.headers['HX-Trigger-After-Swap'] = 'edit-mode-saved'
     return response
 

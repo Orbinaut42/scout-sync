@@ -4,6 +4,7 @@ google-auth-oauthlib
 caldav
 vobject
 PyMySQL
+cryptography
 requests
 xds-protos
 arrow

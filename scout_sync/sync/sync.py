@@ -1,6 +1,8 @@
 import logging
 import contextlib
 import datetime
+import os
+import re
 import requests
 import arrow
 import json
@@ -8,6 +10,7 @@ import time
 import vobject
 import pymysql
 from pymysql.cursors import DictCursor
+from cryptography.fernet import Fernet
 from .google_api import GoogleCalendarAPI
 from caldav.davclient import get_calendar  # get_davclient
 from ..config import config
@@ -24,10 +27,11 @@ logging.getLogger('googleapiclient').setLevel(logging.ERROR)
 class Event:
     """Manages conversion between different event representation
     formats (DBB schedule, Google Calendar, CalDAV, JSON)
-    declined_scouters holds the scouters who declined the invitation in the calendar"""
+    declined_scouters holds the scouters who declined the invitation in the calendar
+    The scouter names and emails are set with set_scouters."""
 
-    _emails = config.emails
-    _names = {v: k for k, v in config.emails.items()}
+    _emails = {}
+    _names = {}
 
     def __init__(
             self, id, datetime,
@@ -45,6 +49,13 @@ class Event:
         self.scouters = scouters
         self.schedule_info = schedule_info
         self.declined_scouters = declined_scouters
+
+    @classmethod
+    def set_scouters(cls, scouters):
+        """Set the scouters (dicts with name and email, which may be None) used to
+        convert between scouter names and calendar attendees"""
+        cls._emails = {s['name']: s['email'] for s in scouters}
+        cls._names = {s['email'].lower(): s['name'] for s in scouters if s['email']}
 
     @classmethod
     def from_calendar_event(cls, event):
@@ -67,13 +78,13 @@ class Event:
         declined_list = []
         for a in event.get('attendees', []):
             if a['responseStatus'] == 'declined':
-                if a['email'] in cls._names:
-                    declined_list.append(cls._names[a['email']])
+                if a['email'].lower() in cls._names:
+                    declined_list.append(cls._names[a['email'].lower()])
 
                 continue
 
             try:
-                scouter_list.append(cls._names[a['email']])
+                scouter_list.append(cls._names[a['email'].lower()])
             except KeyError:
                 logging.warning(
                     f"Unknown email in calendar event at {event['start'].get('dateTime') or event['start'].get('date')}: {a['email']}")  # noqa: E501
@@ -125,13 +136,13 @@ class Event:
             partstat_vals = a.params.get('PARTSTAT') or []
             partstat = str(partstat_vals[0] if partstat_vals else '').upper()
             if partstat == 'DECLINED':
-                if email in cls._names:
-                    declined_list.append(cls._names[email])
+                if email.lower() in cls._names:
+                    declined_list.append(cls._names[email.lower()])
 
                 continue
 
             try:
-                scouter_list.append(cls._names[email])
+                scouter_list.append(cls._names[email.lower()])
             except KeyError:
                 logging.warning(
                     f"Unknown email in calendar event at {dt}: {email}")
@@ -165,8 +176,10 @@ class Event:
         return e
 
     @classmethod
-    def from_DBB_schedule(cls, event, league_name):
-        """Create an event from a JSON object (DBB schedule)"""
+    def from_DBB_schedule(cls, event, league, arenas):
+        """Create an event from a JSON object (DBB schedule)
+        league -> dict schedule league (name and id) the event was downloaded for
+        arenas -> dict arena names by DBB arena id (as string)"""
         try:
             datetime = arrow.get(
                 f"{event['kickoffDate']}T{event['kickoffTime']}",
@@ -176,7 +189,7 @@ class Event:
 
         try:
             location_id = event['matchInfo']['spielfeld']['id']
-            location = ScheduleHandler.arenas.get(str(location_id))
+            location = arenas.get(str(location_id))
             if location is None:
                 logging.info(f"Event at {datetime}: Unknown arena ID in Schedule: {location_id}")
                 location = event['matchInfo']['spielfeld']['bezeichnung']
@@ -192,11 +205,12 @@ class Event:
             id=f"{event['ligaData']['seasonId']}_{event['ligaData']['verbandId']}_{event['matchNo']}",  # noqa: E501
             datetime=datetime,
             location=location,
-            league=league_name,
+            league=league['name'],
             opponent=opponent,
             schedule_info={
                 'match_id': str(event['matchId']),
-                'league_id': str(event['ligaData']['ligaId'])})
+                'league_id': str(event['ligaData']['ligaId']),
+                'schedule_league_id': league['id']})
 
         return e
 
@@ -253,11 +267,11 @@ class Event:
         if self.scouters is not None:
             event['attendees'] = []
             for scouter_name in self.scouters:
-                email = self._emails.get(scouter_name)
-                if email is None:
+                if scouter_name not in self._emails:
                     logging.warning(f"Unknown scouter name in event at {self.datetime}: {scouter_name}")  # noqa: E501
 
-                if email not in [None, '']:
+                email = self._emails.get(scouter_name)
+                if email:
                     event['attendees'].append({
                         "email": email,
                         "displayName": scouter_name
@@ -273,10 +287,11 @@ class Event:
 
         return event
 
-    def as_vevent(self, sequence=0, notify=True):
+    def as_vevent(self, sequence=0, notify=True, organizer=None):
         """create a vobject VEVENT component for the CalDAV API
         sequence -> int iCalendar SEQUENCE number
-        notify -> bool whether attendees should get an invitation (future events)"""
+        notify -> bool whether attendees should get an invitation (future events)
+        organizer -> str email address of the organizer"""
 
         event = vobject.iCalendar().add('vevent')
         event.add('uid').value = self.id
@@ -304,7 +319,6 @@ class Event:
             if league_id is not None:
                 event.add('x-league-id').value = str(league_id)
 
-        organizer = config.caldav_username
         if organizer and '@' in organizer:
             org = event.add('organizer')
             org.value = f'mailto:{organizer}'
@@ -314,11 +328,11 @@ class Event:
             partstat = 'NEEDS-ACTION' if notify else 'ACCEPTED'
             rsvp = 'TRUE' if notify else 'FALSE'
             for scouter_name in self.scouters:
-                email = self._emails.get(scouter_name)
-                if email is None:
+                if scouter_name not in self._emails:
                     logging.warning(f"Unknown scouter name in event at {self.datetime}: {scouter_name}")  # noqa: E501
 
-                if email not in [None, '']:
+                email = self._emails.get(scouter_name)
+                if email:
                     attendee = event.add('attendee')
                     attendee.value = f'mailto:{email}'
                     attendee.params['CN'] = [scouter_name]
@@ -501,12 +515,17 @@ class CalendarHandler(GoogleCalendarAPI):
 
 class CalDavHandler():
     """Manages the communication with a CalDAV API
+    password is encrypted with the configured secret key, the username is the organizer
+    of the events.
     Failed calendar operations are logged and skipped, failed is set if an operation
     failed since the last connect. A connection error (OSError) disconnects the handler,
     so the remaining operations are skipped as well."""
 
-    def __init__(self, calendar_name):
+    def __init__(self, url, calendar_name, username, password):
+        self._url = url
         self._calendar_name = calendar_name
+        self._username = username
+        self._password = password
         self._calendar = None
         self._resources = None
         self.failed = False
@@ -517,10 +536,15 @@ class CalDavHandler():
         self.failed = False
 
         try:
+            if not self._url or not self._calendar_name:
+                raise LookupError('CalDAV URL or calendar name not set')
+
             calendar = get_calendar(
-                url=config.caldav_url,
-                username=config.caldav_username,
-                password=config.caldav_password,
+                url=self._url,
+                username=self._username,
+                password=(
+                    Fernet(config.secret_key).decrypt(self._password.encode()).decode()
+                    if self._password else None),
                 calendar_name=self._calendar_name)
 
             if not calendar:
@@ -533,7 +557,7 @@ class CalDavHandler():
 
         except Exception as e:
             logging.error(
-                f"Connection to CalDAV calendar {self._calendar_name} failed: {e}")
+                f"Connection to CalDAV calendar {self._calendar_name} failed: {e!r}")
 
             return False
 
@@ -683,24 +707,26 @@ class CalDavHandler():
         now = arrow.now(config.timezone)
         return any(dt is not None and dt > now for dt in datetimes)
 
-    @staticmethod
-    def _as_calendar_ical(event, sequence, notify):
+    def _as_calendar_ical(self, event, sequence, notify):
         calendar = vobject.iCalendar()
         calendar.add('prodid').value = '-//Scout Sync//'
         calendar.add('version').value = '2.0'
-        calendar.add(event.as_vevent(sequence=sequence, notify=notify))
+        calendar.add(event.as_vevent(
+            sequence=sequence, notify=notify, organizer=self._username))
         return calendar
 
 
 class ScheduleHandler:
-    "manages downloads from the DBB game schedule database"
+    """manages downloads from the DBB game schedule database
+    leagues -> list of schedule league dicts (DatabaseHandler.list_schedule_leagues)
+    arenas -> dict arena names by DBB arena id (as string)"""
 
-    arenas = config.schedule_arenas
     _REQUEST_TIMEOUT = config.schedule_request_timeout
 
-    def __init__(self, leagues):
+    def __init__(self, leagues, arenas):
         self._schedule = []
         self._leagues = leagues
+        self._arenas = arenas
 
     def connect(self):
         api_url = 'https://www.basketball-bund.net/rest'
@@ -713,7 +739,7 @@ class ScheduleHandler:
         with requests.Session() as s:
             for league in self._leagues:
                 # get the complete league schedule
-                league_name = league['league_name']
+                league_name = league['name']
                 league_id = league['league_id']
                 team_permanent_id = league['team_permanent_id']
                 team_season_id = league['team_season_id']
@@ -776,18 +802,18 @@ class ScheduleHandler:
                         logging.warning(f"Can not download game details for game {match_id} for league {league_name} ({r.status_code}: {r.reason})")  # noqa: E501
                         continue
 
-                    self._schedule.append((match_info['data'], league_name))
+                    self._schedule.append((match_info['data'], league))
 
         logging.info(f"Downloaded {len(self._schedule)} game schedules from {len(self._leagues)} leagues")  # noqa: E501
         return True
 
     def list_events(self):
         events = []
-        for match, league_name in self._schedule:
+        for match, league in self._schedule:
             cancelled = any([match['abgesagt'], match['verzicht']])
 
             if not cancelled:
-                events.append(Event.from_DBB_schedule(match, league_name))
+                events.append(Event.from_DBB_schedule(match, league, self._arenas))
 
         return events
 
@@ -801,8 +827,7 @@ class ScheduleHandler:
         """Check if all relevant properties of the downloaded league
         are present and readable"""
         try:
-            matches = league['data']['matches']
-            if matches is not None and not isinstance(matches, list):
+            if not isinstance(league['data']['matches'], list):
                 raise TypeError()
 
         except Exception:
@@ -852,17 +877,22 @@ class ScheduleHandler:
 
 
 class DatabaseHandler():
-    """Manages the event storage in the MariaDB database
+    """Manages the storage in the MariaDB database
     Use as context manager to connect and close the connection. Statements outside of
-    transaction() are committed immediately.
-    The invited flag of a scouter is set if the calendar holds an active (not declined)
-    invitation for the scouter."""
+    transaction() are committed immediately. Unless check_schema is False, the first
+    connection of the process fails if the database schema version does not match
+    SCHEMA_VERSION.
+    The scouters of the events are given by name. The invited flag of a scouter is set if
+    the calendar holds an active (not declined) invitation for the scouter."""
 
+    SCHEMA_VERSION = 1
+    _SCHEMA_FILE = os.path.join(os.path.dirname(__file__), 'schema.sql')
     _SYNC_LOCK_TIMEOUT = 300
-    _schema_created = False
+    _schema_checked = False
 
-    def __init__(self):
+    def __init__(self, check_schema=True):
         self._connection = None
+        self._check_schema = check_schema
 
     def __enter__(self):
         self._connection = pymysql.connect(
@@ -876,46 +906,47 @@ class DatabaseHandler():
             connect_timeout=10,
             cursorclass=DictCursor)
 
-        if not DatabaseHandler._schema_created:
+        if self._check_schema and not DatabaseHandler._schema_checked:
             try:
-                with self._connection.cursor() as cursor:
-                    cursor.execute("""
-                        CREATE TABLE IF NOT EXISTS events (
-                            id VARCHAR(255) NOT NULL PRIMARY KEY,
-                            datetime DATETIME NULL COMMENT 'UTC',
-                            location TEXT NULL,
-                            league TEXT NULL,
-                            opponent TEXT NULL,
-                            match_id VARCHAR(64) NULL,
-                            league_id VARCHAR(64) NULL
-                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""")
-                    cursor.execute("""
-                        CREATE TABLE IF NOT EXISTS event_scouters (
-                            id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                            event_id VARCHAR(255) NOT NULL,
-                            scouter VARCHAR(255) NOT NULL,
-                            invited BOOLEAN NOT NULL DEFAULT FALSE,
-                            UNIQUE KEY event_scouter (event_id, scouter),
-                            CONSTRAINT event_scouters_event FOREIGN KEY (event_id)
-                                REFERENCES events (id) ON DELETE CASCADE
-                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""")
-                    cursor.execute("""
-                        CREATE TABLE IF NOT EXISTS sync_state (
-                            name VARCHAR(64) NOT NULL PRIMARY KEY,
-                            value TEXT NULL
-                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""")
+                version = self.get_settings().get('schema_version')
+            except pymysql.err.ProgrammingError:
+                version = None
 
-            except Exception:
+            if version != str(self.SCHEMA_VERSION):
                 self._connection.close()
-                raise
+                if version is None:
+                    raise RuntimeError(
+                        f"Database {config.database_name} is not initialised, create the "
+                        f"tables with: python -m scout_sync.sync --init-database")
 
-            DatabaseHandler._schema_created = True
+                raise RuntimeError(
+                    f"Database {config.database_name} has schema version {version}, "
+                    f"expected version {self.SCHEMA_VERSION}")
+
+            DatabaseHandler._schema_checked = True
 
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
         if self._connection.open:
             self._connection.close()
+
+    def init_schema(self):
+        """Create the tables of schema.sql, the database must not contain any tables"""
+        with self._connection.cursor() as cursor:
+            cursor.execute('SHOW TABLES')
+            if cursor.fetchall():
+                raise RuntimeError(
+                    f"Database {config.database_name} already contains tables")
+
+            with open(self._SCHEMA_FILE, encoding='utf8') as schema_file:
+                schema = re.sub(r'^\s*--.*$', '', schema_file.read(), flags=re.MULTILINE)
+
+            for statement in schema.split(';'):
+                if statement.strip():
+                    cursor.execute(statement)
+
+        logging.info(f"Created the tables in database {config.database_name}")
 
     @contextlib.contextmanager
     def transaction(self):
@@ -940,20 +971,71 @@ class DatabaseHandler():
                 (f'scout_sync.{config.database_name}'[:64], self._SYNC_LOCK_TIMEOUT))
             return cursor.fetchone()['locked'] == 1
 
-    def get_state(self, name):
-        """Return a stored sync state value, or None if the value is not set"""
+    def get_settings(self):
+        """Return all settings as dict of name: value"""
         with self._connection.cursor() as cursor:
-            cursor.execute('SELECT value FROM sync_state WHERE name = %s', (name,))
-            row = cursor.fetchone()
+            cursor.execute('SELECT name, value FROM settings')
+            return {row['name']: row['value'] for row in cursor.fetchall()}
 
-        return None if row is None else row['value']
-
-    def set_state(self, name, value):
+    def set_setting(self, name, value):
         with self._connection.cursor() as cursor:
             cursor.execute(
-                'INSERT INTO sync_state (name, value) VALUES (%s, %s) '
+                'INSERT INTO settings (name, value) VALUES (%s, %s) '
                 'ON DUPLICATE KEY UPDATE value = VALUES(value)',
                 (name, value))
+
+    def list_scouters(self):
+        """Return the scouters as dicts with name, email (None if the scouter gets no
+        invitations) and active, sorted by name"""
+        with self._connection.cursor() as cursor:
+            cursor.execute('SELECT name, email, active FROM scouters ORDER BY name')
+            return [
+                {'name': row['name'], 'email': row['email'], 'active': bool(row['active'])}
+                for row in cursor.fetchall()]
+
+    def list_teams(self):
+        """Return the teams as dicts with the league scan parameters"""
+        list_columns = (
+            'verband_ids', 'ligatyp_ids', 'akg_geschlecht_ids', 'altersklasse_ids',
+            'spielklasse_ids')
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT id, name, team_permanent_id, default_required_scouters, '
+                f'{", ".join(list_columns)} FROM teams ORDER BY id')
+            rows = cursor.fetchall()
+
+        for row in rows:
+            for column in list_columns:
+                row[column] = json.loads(row[column])
+
+        return rows
+
+    def list_schedule_leagues(self):
+        """Return the leagues of the DBB schedule as dicts, including the
+        team_permanent_id of their team"""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT l.id, l.name, l.league_id, l.team_id, t.team_permanent_id, '
+                'l.team_season_id, l.required_scouters '
+                'FROM schedule_leagues l JOIN teams t ON t.id = l.team_id ORDER BY l.id')
+            return cursor.fetchall()
+
+    def add_schedule_leagues(self, leagues):
+        """Insert the leagues (dicts with name, league_id, team_id and required_scouters)"""
+        with self._connection.cursor() as cursor:
+            for league in leagues:
+                cursor.execute(
+                    'INSERT INTO schedule_leagues (name, league_id, team_id, required_scouters) '
+                    'VALUES (%(name)s, %(league_id)s, %(team_id)s, %(required_scouters)s)',
+                    league)
+                logging.info(
+                    f"Added schedule league {league['name']} ({league['league_id']})")
+
+    def list_arenas(self):
+        """Return the arena names by DBB arena id (as string)"""
+        with self._connection.cursor() as cursor:
+            cursor.execute('SELECT id, name FROM arenas')
+            return {str(row['id']): row['name'] for row in cursor.fetchall()}
 
     def list_events(self, for_update=False):
         """Return all stored events
@@ -961,8 +1043,10 @@ class DatabaseHandler():
         with self._connection.cursor() as cursor:
             cursor.execute(
                 'SELECT e.id, e.datetime, e.location, e.league, e.opponent, '
-                'e.match_id, e.league_id, s.scouter '
-                'FROM events e LEFT JOIN event_scouters s ON s.event_id = e.id '
+                'e.match_id, e.league_id, e.schedule_league_id, c.name AS scouter '
+                'FROM events e '
+                'LEFT JOIN event_scouters s ON s.event_id = e.id '
+                'LEFT JOIN scouters c ON c.id = s.scouter_id '
                 'ORDER BY e.datetime, e.id, s.id' + (' FOR UPDATE' if for_update else ''))
             rows = cursor.fetchall()
 
@@ -981,7 +1065,10 @@ class DatabaseHandler():
                     scouters=[],
                     schedule_info=(
                         None if row['match_id'] is None and row['league_id'] is None
-                        else {'match_id': row['match_id'], 'league_id': row['league_id']}))
+                        else {
+                            'match_id': row['match_id'],
+                            'league_id': row['league_id'],
+                            'schedule_league_id': row['schedule_league_id']}))
 
             if row['scouter'] is not None:
                 events[row['id']].scouters.append(row['scouter'])
@@ -994,16 +1081,12 @@ class DatabaseHandler():
         with self._connection.cursor() as cursor:
             for ev in events:
                 cursor.execute(
-                    'INSERT INTO events '
-                    '(id, datetime, location, league, opponent, match_id, league_id) '
+                    'INSERT INTO events (id, datetime, location, league, opponent, '
+                    'match_id, league_id, schedule_league_id) '
                     'VALUES (%(id)s, %(datetime)s, %(location)s, %(league)s, %(opponent)s, '
-                    '%(match_id)s, %(league_id)s)',
+                    '%(match_id)s, %(league_id)s, %(schedule_league_id)s)',
                     self._event_values(ev))
-                if ev.scouters:
-                    cursor.executemany(
-                        'INSERT INTO event_scouters (event_id, scouter, invited) '
-                        'VALUES (%s, %s, %s)',
-                        [(ev.id, scouter, invited) for scouter in dict.fromkeys(ev.scouters)])
+                self._insert_scouters(cursor, ev.id, dict.fromkeys(ev.scouters or []), invited)
 
                 logging.info(f"Added event to database:\n\t\t{ev}")
 
@@ -1015,27 +1098,30 @@ class DatabaseHandler():
                 cursor.execute(
                     'UPDATE events SET datetime = %(datetime)s, location = %(location)s, '
                     'league = %(league)s, opponent = %(opponent)s, '
-                    'match_id = %(match_id)s, league_id = %(league_id)s '
+                    'match_id = %(match_id)s, league_id = %(league_id)s, '
+                    'schedule_league_id = %(schedule_league_id)s '
                     'WHERE id = %(id)s',
                     self._event_values(ev))
 
                 if ev.scouters is not None:
                     cursor.execute(
-                        'SELECT scouter FROM event_scouters WHERE event_id = %s', (ev.id,))
-                    stored_scouters = [row['scouter'] for row in cursor.fetchall()]
+                        'SELECT c.name FROM event_scouters s '
+                        'JOIN scouters c ON c.id = s.scouter_id WHERE s.event_id = %s',
+                        (ev.id,))
+                    stored_scouters = [row['name'] for row in cursor.fetchall()]
 
                     removed_scouters = [s for s in stored_scouters if s not in ev.scouters]
                     if removed_scouters:
                         cursor.execute(
-                            'DELETE FROM event_scouters WHERE event_id = %s AND scouter IN %s',
+                            'DELETE s FROM event_scouters s '
+                            'JOIN scouters c ON c.id = s.scouter_id '
+                            'WHERE s.event_id = %s AND c.name IN %s',
                             (ev.id, removed_scouters))
 
-                    added_scouters = [
-                        s for s in dict.fromkeys(ev.scouters) if s not in stored_scouters]
-                    if added_scouters:
-                        cursor.executemany(
-                            'INSERT INTO event_scouters (event_id, scouter) VALUES (%s, %s)',
-                            [(ev.id, scouter) for scouter in added_scouters])
+                    self._insert_scouters(
+                        cursor, ev.id,
+                        [s for s in dict.fromkeys(ev.scouters) if s not in stored_scouters],
+                        False)
 
                 logging.info(f"Updated event in database:\n\t\t{ev}")
 
@@ -1054,8 +1140,8 @@ class DatabaseHandler():
         with self._connection.cursor() as cursor:
             for scouter in scouters:
                 cursor.execute(
-                    'DELETE FROM event_scouters '
-                    'WHERE event_id = %s AND scouter = %s AND invited',
+                    'DELETE s FROM event_scouters s JOIN scouters c ON c.id = s.scouter_id '
+                    'WHERE s.event_id = %s AND c.name = %s AND s.invited',
                     (event_id, scouter))
                 if cursor.rowcount:
                     removed.append(scouter)
@@ -1068,12 +1154,23 @@ class DatabaseHandler():
         with self._connection.cursor() as cursor:
             if scouters:
                 cursor.execute(
-                    'UPDATE event_scouters SET invited = scouter IN %s WHERE event_id = %s',
+                    'UPDATE event_scouters s JOIN scouters c ON c.id = s.scouter_id '
+                    'SET s.invited = c.name IN %s WHERE s.event_id = %s',
                     (list(scouters), event_id))
             else:
                 cursor.execute(
                     'UPDATE event_scouters SET invited = FALSE WHERE event_id = %s',
                     (event_id,))
+
+    @staticmethod
+    def _insert_scouters(cursor, event_id, scouters, invited):
+        for scouter in scouters:
+            cursor.execute(
+                'INSERT INTO event_scouters (event_id, scouter_id, invited) '
+                'SELECT %s, id, %s FROM scouters WHERE name = %s',
+                (event_id, invited, scouter))
+            if not cursor.rowcount:
+                raise ValueError(f"Unknown scouter for event {event_id}: {scouter}")
 
     @staticmethod
     def _event_values(event):
@@ -1087,7 +1184,8 @@ class DatabaseHandler():
             'league': event.league,
             'opponent': event.opponent,
             'match_id': schedule_info.get('match_id'),
-            'league_id': schedule_info.get('league_id')}
+            'league_id': schedule_info.get('league_id'),
+            'schedule_league_id': schedule_info.get('schedule_league_id')}
 
 
 def sync(source):
@@ -1095,7 +1193,7 @@ def sync(source):
     valid sources are 'schedule' (DBB schedule) and 'database' (calendar only).
     The scouters who declined their invitation in the calendar are removed from the
     database events. If the calendar is not available, only the database is updated.
-    The first sync imports the events from the calendar into the database.
+    Without schedule leagues in the database, the schedule is not downloaded.
     Returns True if the calendar was updated without errors, False if the sync was
     skipped or the calendar could not be updated completely."""
 
@@ -1105,42 +1203,29 @@ def sync(source):
     if source not in ('schedule', 'database'):
         raise ValueError(f"Invalid value for source: {source}!")
 
-    if source == 'schedule':
-        schedule_leagues = config.schedule_leagues
-        if schedule_leagues is None:
-            logging.warning(
-                f"Skipping sync: schedule leagues file "
-                f"{config.schedule_leagues_file} not found")
-            return False
-
     with DatabaseHandler() as db_hdl:
         if not db_hdl.lock_sync():
             logging.warning('Skipping sync: another sync is still running')
             return False
 
+        scouters = db_hdl.list_scouters()
+        Event.set_scouters(scouters)
         if config.calendar_backend == 'caldav':
-            calendar_hdl = CalDavHandler(config.caldav_calendar_name)
+            settings = db_hdl.get_settings()
+            calendar_hdl = CalDavHandler(
+                url=settings.get('caldav_url'),
+                calendar_name=settings.get('caldav_calendar_name'),
+                username=settings.get('caldav_username'),
+                password=settings.get('caldav_password'))
         else:
             calendar_hdl = CalendarHandler(config.calendar_id)
 
-        if db_hdl.get_state('calendar_import') is None:
-            # the calendar stored the events before the database was introduced
-            calendar_events = calendar_hdl.list_events() if calendar_hdl.connect() else None
-            if calendar_events is None:
-                raise RuntimeError(
-                    'Initial import of the calendar events into the database failed: '
-                    'calendar not available.')
+        schedule_leagues = db_hdl.list_schedule_leagues() if source == 'schedule' else []
+        if source == 'schedule' and not schedule_leagues:
+            logging.warning('Skipping the schedule download: no schedule leagues in the database')
 
-            db_ids = {e.id for e in db_hdl.list_events()}
-            import_events = {e.id: e for e in calendar_events if e.id not in db_ids}
-            with db_hdl.transaction():
-                db_hdl.add_events(import_events.values(), invited=True)
-                db_hdl.set_state('calendar_import', arrow.utcnow().isoformat())
-
-            logging.info(f"Imported {len(import_events)} calendar events into the database")
-
-        if source == 'schedule':
-            schedule_hdl = ScheduleHandler(schedule_leagues)
+        if schedule_leagues:
+            schedule_hdl = ScheduleHandler(schedule_leagues, db_hdl.list_arenas())
             if not schedule_hdl.connect():
                 raise RuntimeError('DBB schedule download failed.')
 
@@ -1214,8 +1299,11 @@ def sync(source):
         calendar_hdl.delete_events(delete_events)
 
         # remember which scouters have an active invitation in the calendar
+        email_scouters = {scouter['name'] for scouter in scouters if scouter['email']}
         invited_scouters = {cal_id: cal_ev.scouters for cal_id, cal_ev in calendar_events.items()}
-        invited_scouters.update({ev.id: ev.scouters for ev in written_events})
+        invited_scouters.update({
+            ev.id: [name for name in ev.scouters if name in email_scouters]
+            for ev in written_events})
         with db_hdl.transaction():
             for db_id, db_ev in db_events.items():
                 if db_ev.scouters:

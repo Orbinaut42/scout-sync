@@ -1,4 +1,3 @@
-import csv
 import json
 import logging
 from pathlib import Path
@@ -7,6 +6,7 @@ import requests
 from jsonschema import ValidationError, validate
 
 from scout_sync.config import config
+from scout_sync.sync import DatabaseHandler
 
 
 logger = logging.getLogger(__name__)
@@ -90,60 +90,51 @@ def _find_team_leagues(session, params, team_permanent_id):
     return league_ids
 
 
-def _append_schedule_leagues(scan_results):
-    leagues_path = Path(config.schedule_leagues_file)
-    known_leagues = set()
-    write_header = True
-    prepend_newline = False
+def update_schedule_leagues():
+    """Scan the DBB league list for leagues with home games of the teams in the database
+    and add the leagues that are not stored yet to the schedule leagues"""
 
-    if leagues_path.exists() and leagues_path.stat().st_size > 0:
+    with DatabaseHandler() as db_hdl:
+        token = db_hdl.get_settings().get('scan_token', '0')
+        teams = db_hdl.list_teams()
         known_leagues = {
-            (league['league_id'], league['team_permanent_id'])
-            for league in config.schedule_leagues}
-        write_header = False
-        with leagues_path.open('rb') as file:
-            file.seek(-1, 2)
-            prepend_newline = file.read(1) != b'\n'
+            (league['league_id'], league['team_id'])
+            for league in db_hdl.list_schedule_leagues()}
+
+    try:
+        token = json.loads(token)
+    except json.JSONDecodeError:
+        pass
 
     new_leagues = []
-    for team_name, team in scan_results.items():
-        for league_id in team['league_ids']:
-            if (league_id, team['team_permanent_id']) in known_leagues:
+    with requests.Session() as session:
+        for team in teams:
+            if team['team_permanent_id'] is None:
                 continue
 
-            known_leagues.add((league_id, team['team_permanent_id']))
-            new_leagues.append([team_name, league_id, team['team_permanent_id'], ''])
-
-    if not new_leagues:
-        return
-
-    with leagues_path.open('a', encoding='utf-8', newline='') as file:
-        if prepend_newline:
-            file.write('\n')
-
-        writer = csv.writer(file, lineterminator='\n')
-        if write_header:
-            writer.writerow([
-                'league_name', 'league_id', 'team_permanent_id', 'team_season_id'])
-
-        writer.writerows(new_leagues)
-
-    for league in new_leagues:
-        logger.info('Added league: %s', league)
-
-
-def update_schedule_leagues():
-    scan_results = {}
-
-    with requests.Session() as session:
-        for team_name, params in config.scan_leagues.items():
-            team_permanent_id = params.pop('teamPermanentId')
-            league_ids = _find_team_leagues(session, params, team_permanent_id)
-            scan_results[team_name] = {
-                'team_permanent_id': team_permanent_id,
-                'league_ids': league_ids}
+            params = {
+                'token': token,
+                'verbandIds': team['verband_ids'],
+                'ligatypIds': team['ligatyp_ids'],
+                'akgGeschlechtIds': team['akg_geschlecht_ids'],
+                'altersklasseIds': team['altersklasse_ids'],
+                'spielklasseIds': team['spielklasse_ids']}
+            league_ids = _find_team_leagues(session, params, team['team_permanent_id'])
             logger.debug(
                 'Leagues for %s (%s): %s',
-                team_name, team_permanent_id, league_ids)
+                team['name'], team['team_permanent_id'], league_ids)
 
-    _append_schedule_leagues(scan_results)
+            for league_id in league_ids:
+                if (league_id, team['id']) in known_leagues:
+                    continue
+
+                known_leagues.add((league_id, team['id']))
+                new_leagues.append({
+                    'name': team['name'],
+                    'league_id': league_id,
+                    'team_id': team['id'],
+                    'required_scouters': team['default_required_scouters']})
+
+    if new_leagues:
+        with DatabaseHandler() as db_hdl, db_hdl.transaction():
+            db_hdl.add_schedule_leagues(new_leagues)

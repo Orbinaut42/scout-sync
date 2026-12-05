@@ -42,6 +42,7 @@ def test_page_and_fragments_render_sorted_escaped_and_locked(app_env):
 
     assert page.status_code == 200
     page_body = page.get_data(as_text=True)
+    assert '<title>Scouting Test</title>' in page_body
     assert 'bootstrap-5.3.3.min.css' in page_body
     assert 'htmx-2.0.4.min.js' in page_body
     assert 'toast.js' in page_body
@@ -542,6 +543,7 @@ def test_failed_sync_job_schedules_calendar_retry(app_env, monkeypatch, caplog, 
         return result
 
     monkeypatch.setattr(app_module, 'sync', failing_sync)
+    monkeypatch.setattr(type(config), 'calendar_retry_interval', property(lambda _: 7))
     before = arrow.now()
 
     with caplog.at_level(logging.WARNING):
@@ -553,8 +555,8 @@ def test_failed_sync_job_schedules_calendar_retry(app_env, monkeypatch, caplog, 
     assert kwargs['id'] == 'calendar-retry'
     assert kwargs['replace_existing'] is True
     assert kwargs['misfire_grace_time'] is None
-    assert before.shift(minutes=5) <= arrow.get(kwargs['run_date']) <= arrow.now().shift(minutes=5)
-    assert 'Calendar sync is repeated in 5 minutes' in caplog.text
+    assert before.shift(minutes=7) <= arrow.get(kwargs['run_date']) <= arrow.now().shift(minutes=7)
+    assert 'Calendar sync is repeated in 7 minutes' in caplog.text
 
 
 def test_calendar_retry_repeats_until_sync_succeeds(app_env, monkeypatch):
@@ -568,3 +570,32 @@ def test_calendar_retry_repeats_until_sync_succeeds(app_env, monkeypatch):
 
     assert len(app_env['scheduler'].jobs) == 2
     assert all(kwargs['id'] == 'calendar-retry' for _, kwargs in app_env['scheduler'].jobs)
+
+
+def test_missing_submit_password_rejects_every_password(app_env):
+    del app_env['database'].settings['submit_pw']
+
+    response = app_env['client'].post('/list/edit', data=submit_data())
+
+    assert response.headers['HX-Retarget'] == '#toastContainer'
+    assert 'Passwort falsch.' in response.get_data(as_text=True)
+    assert app_env['database'].writes == []
+    assert app_env['scheduler'].jobs == []
+
+
+def test_editor_offers_active_and_assigned_scouters(app_env):
+    app_env['database'].scouters = [
+        {'name': 'Alice', 'email': 'alice@example.com', 'active': True},
+        {'name': 'Bob', 'email': 'bob@example.com', 'active': False},
+        {'name': 'Carol', 'email': None, 'active': False}]
+    app_env['database'].store_json(stored_events()[:1])
+    client = app_env['client']
+
+    editor = client.get('/list/edit').get_data(as_text=True)
+    new_row = client.get('/list/edit/row').get_data(as_text=True)
+
+    assert 'value="Alice"' in editor
+    assert 'value="Bob" selected' in editor
+    assert 'value="Carol"' not in editor
+    assert 'value="Alice"' in new_row
+    assert 'value="Bob"' not in new_row

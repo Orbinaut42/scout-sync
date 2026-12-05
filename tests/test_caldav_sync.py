@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import arrow
 import pytest
 import vobject
+from cryptography.fernet import Fernet
 
 from scout_sync.config import config
 from scout_sync.sync.sync import CalDavHandler, Event
@@ -18,13 +19,29 @@ NAMES = {
     'Alice': 'alice@example.com',
     'Bob': 'bob@example.com'}
 EMAILS = {email: name for name, email in NAMES.items()}
+SECRET_KEY = Fernet.generate_key().decode()
+CALDAV_SETTINGS = {
+    'caldav_url': 'https://caldav.example.com',
+    'caldav_calendar_name': 'Scouting',
+    'caldav_username': 'scout@example.com',
+    'caldav_password': Fernet(SECRET_KEY).encrypt(b'caldav-secret').decode()}
 
 
 @pytest.fixture
 def scouter_maps(monkeypatch):
     monkeypatch.setattr(Event, '_emails', NAMES.copy())
     monkeypatch.setattr(Event, '_names', EMAILS.copy())
+    monkeypatch.setattr(type(config), 'secret_key', property(lambda _: SECRET_KEY))
     return NAMES
+
+
+def caldav_handler(**overrides):
+    settings = {**CALDAV_SETTINGS, **overrides}
+    return CalDavHandler(
+        url=settings['caldav_url'],
+        calendar_name=settings['caldav_calendar_name'],
+        username=settings['caldav_username'],
+        password=settings['caldav_password'])
 
 
 def future_event(**overrides):
@@ -162,17 +179,8 @@ def connected_handler(monkeypatch, resources=None, scheduling=True):
     calendar.client = client
     monkeypatch.setattr(
         sync_module, 'get_calendar', lambda **kwargs: calendar)
-    monkeypatch.setattr(
-        type(config), 'caldav_url',
-        property(lambda _: 'https://caldav.example.com'))
-    monkeypatch.setattr(
-        type(config), 'caldav_username',
-        property(lambda _: 'scout@example.com'))
-    monkeypatch.setattr(
-        type(config), 'caldav_password',
-        property(lambda _: 'secret'))
 
-    handler = CalDavHandler('Scouting')
+    handler = caldav_handler()
     assert handler.connect() is True
     return handler, calendar
 
@@ -235,14 +243,37 @@ def test_as_vevent_writes_sequence(scouter_maps):
     assert int(vevent.sequence.value) == 4
 
 
-def test_as_vevent_sets_organizer_from_caldav_username(scouter_maps, monkeypatch):
-    monkeypatch.setattr(
-        type(config), 'caldav_username',
-        property(lambda _: 'scout@example.com'))
-
-    vevent = future_event().as_vevent()
+def test_as_vevent_sets_organizer(scouter_maps):
+    vevent = future_event().as_vevent(organizer='scout@example.com')
 
     assert vevent.organizer.value == 'mailto:scout@example.com'
+    assert 'organizer' not in future_event().as_vevent().contents
+
+
+def test_set_scouters_matches_emails_case_insensitive(monkeypatch):
+    monkeypatch.setattr(Event, '_emails', {})
+    monkeypatch.setattr(Event, '_names', {})
+    Event.set_scouters([
+        {'name': 'Alice', 'email': 'Alice@Example.com', 'active': True},
+        {'name': 'Guest', 'email': None, 'active': True}])
+    vevent = future_event(scouters=['Alice']).as_vevent()
+    attendees(vevent)[0].value = 'MAILTO:ALICE@example.COM'
+
+    assert Event.from_vevent(vevent).scouters == ['Alice']
+
+
+def test_scouter_without_email_gets_no_invitation_and_no_warning(scouter_maps, caplog):
+    Event.set_scouters([
+        {'name': 'Alice', 'email': 'alice@example.com', 'active': True},
+        {'name': 'Guest', 'email': None, 'active': True}])
+
+    with caplog.at_level(logging.WARNING):
+        vevent = future_event(scouters=['Alice', 'Guest']).as_vevent()
+        calendar_event = future_event(scouters=['Alice', 'Guest']).as_calendar_event()
+
+    assert [str(a.params['CN'][0]) for a in attendees(vevent)] == ['Alice']
+    assert [a['displayName'] for a in calendar_event['attendees']] == ['Alice']
+    assert caplog.text == ''
 
 
 def test_from_vevent_skips_declined_attendees(scouter_maps):
@@ -275,10 +306,11 @@ def test_from_vevent_handles_single_attendee(scouter_maps):
 
 
 def test_connect_fails_without_url(scouter_maps, monkeypatch, caplog):
-    monkeypatch.setattr(sync_module, 'get_calendar', lambda **kwargs: None)
-    monkeypatch.setattr(
-        type(config), 'caldav_url', property(lambda _: ''))
-    handler = CalDavHandler('Scouting')
+    def fail(**kwargs):
+        raise AssertionError('calendar must not be accessed')
+
+    monkeypatch.setattr(sync_module, 'get_calendar', fail)
+    handler = caldav_handler(caldav_url=None)
 
     with caplog.at_level(logging.ERROR):
         assert handler.connect() is False
@@ -286,12 +318,45 @@ def test_connect_fails_without_url(scouter_maps, monkeypatch, caplog):
     assert 'Connection to CalDAV calendar Scouting failed' in caplog.text
 
 
-def test_connect_fails_for_unknown_calendar(scouter_maps, monkeypatch, caplog):
+def test_connect_decrypts_password(scouter_maps, monkeypatch):
+    requests = []
+
+    def get_calendar(**kwargs):
+        requests.append(kwargs)
+
+    monkeypatch.setattr(sync_module, 'get_calendar', get_calendar)
+
+    caldav_handler().connect()
+    caldav_handler(caldav_password=None).connect()
+
+    assert requests == [
+        {
+            'url': 'https://caldav.example.com',
+            'username': 'scout@example.com',
+            'password': 'caldav-secret',
+            'calendar_name': 'Scouting'},
+        {
+            'url': 'https://caldav.example.com',
+            'username': 'scout@example.com',
+            'password': None,
+            'calendar_name': 'Scouting'}]
+
+
+def test_connect_fails_with_wrong_secret_key(scouter_maps, monkeypatch, caplog):
     monkeypatch.setattr(sync_module, 'get_calendar', lambda **kwargs: None)
     monkeypatch.setattr(
-        type(config), 'caldav_url',
-        property(lambda _: 'https://caldav.example.com'))
-    handler = CalDavHandler('Scouting')
+        type(config), 'secret_key', property(lambda _: Fernet.generate_key().decode()))
+    handler = caldav_handler()
+
+    with caplog.at_level(logging.ERROR):
+        assert handler.connect() is False
+
+    assert 'Connection to CalDAV calendar Scouting failed: InvalidToken' in caplog.text
+
+
+def test_connect_fails_for_unknown_calendar(scouter_maps, monkeypatch, caplog):
+    monkeypatch.setattr(sync_module, 'get_calendar', lambda **kwargs: None)
+    handler = caldav_handler()
 
     with caplog.at_level(logging.ERROR):
         assert handler.connect() is False
@@ -307,13 +372,13 @@ def test_connect_success_logs(scouter_maps, monkeypatch, caplog):
 
 
 def test_list_events_when_disconnected_returns_none(scouter_maps):
-    handler = CalDavHandler('Scouting')
+    handler = caldav_handler()
 
     assert handler.list_events() is None
 
 
 def test_mutators_when_disconnected_are_noops(scouter_maps):
-    handler = CalDavHandler('Scouting')
+    handler = caldav_handler()
 
     handler.add_events([future_event()])
     handler.update_events([future_event()])
@@ -438,29 +503,12 @@ def test_calendar_backend_property_values():
         backend_value('outlook')
 
 
-def test_sync_skips_when_schedule_leagues_file_missing(monkeypatch, tmp_path, caplog):
-    def fail(*args, **kwargs):
-        raise AssertionError('calendar must not be accessed')
-
-    monkeypatch.setattr(
-        type(config), 'schedule_leagues_file',
-        property(lambda _: str(tmp_path / 'missing.csv')))
-    monkeypatch.setattr(sync_module, 'DatabaseHandler', fail)
-    monkeypatch.setattr(sync_module, 'CalDavHandler', fail)
-    monkeypatch.setattr(sync_module, 'CalendarHandler', fail)
-
-    with caplog.at_level(logging.WARNING):
-        assert sync_module.sync('schedule') is False
-
-    assert 'Skipping sync' in caplog.text
-
-
 def test_connect_handles_connection_errors(scouter_maps, monkeypatch, caplog):
     def unreachable(**kwargs):
         raise OSError('name resolution failed')
 
     monkeypatch.setattr(sync_module, 'get_calendar', unreachable)
-    handler = CalDavHandler('Scouting')
+    handler = caldav_handler()
 
     with caplog.at_level(logging.ERROR):
         assert handler.connect() is False
@@ -590,7 +638,10 @@ def dbb_event(match_no, **overrides):
         'league': 'BBL',
         'opponent': 'Opponent A',
         'scouters': [],
-        'schedule_info': {'match_id': str(1000 + match_no), 'league_id': str(LEAGUE_ID)}}
+        'schedule_info': {
+            'match_id': str(1000 + match_no),
+            'league_id': str(LEAGUE_ID),
+            'schedule_league_id': 1}}
     values.update(overrides)
     return Event(**values)
 
@@ -629,27 +680,24 @@ def sync_env(monkeypatch, scouter_maps, database):
         calendar_available=True,
         responses={},
         requested_urls=[])
-    database.state['calendar_import'] = '2026-11-29T00:00:00+00:00'
+    database.settings.update(CALDAV_SETTINGS)
+    database.teams = [{'id': 1, 'name': 'BBL', 'team_permanent_id': TEAM_ID}]
+    database.schedule_leagues = [{
+        'id': 1,
+        'name': 'BBL',
+        'league_id': LEAGUE_ID,
+        'team_id': 1,
+        'team_permanent_id': TEAM_ID,
+        'team_season_id': None,
+        'required_scouters': 2}]
 
     monkeypatch.setattr(sync_module, 'DatabaseHandler', database.handler)
     monkeypatch.setattr(
         sync_module, 'get_calendar',
         lambda **kwargs: env.calendar if env.calendar_available else None)
     monkeypatch.setattr(sync_module.requests, 'Session', lambda: FakeSession(env))
-    monkeypatch.setattr(sync_module.ScheduleHandler, 'arenas', {})
     monkeypatch.setattr(
         type(config), 'calendar_backend', property(lambda _: 'caldav'))
-    monkeypatch.setattr(
-        type(config), 'caldav_calendar_name', property(lambda _: 'Scouting'))
-    monkeypatch.setattr(
-        type(config), 'caldav_username', property(lambda _: 'scout@example.com'))
-    monkeypatch.setattr(
-        type(config), 'schedule_leagues',
-        property(lambda _: [{
-            'league_name': 'BBL',
-            'league_id': LEAGUE_ID,
-            'team_permanent_id': TEAM_ID,
-            'team_season_id': None}]))
 
     return env
 
@@ -659,42 +707,57 @@ def test_sync_rejects_unknown_source(sync_env):
         sync_module.sync('cache')
 
 
-def test_first_sync_imports_calendar_events_into_database(sync_env):
-    sync_env.database.state.clear()
+def test_sync_uses_scouters_and_calendar_settings_from_database(sync_env):
+    sync_env.database.scouters = [
+        {'name': 'Carol', 'email': 'carol@example.com', 'active': True}]
     sync_env.database.handler().add_events([
-        future_event(id='manual-created-before-import', schedule_info=None, scouters=[])])
-    seed_calendar(sync_env.calendar, [
-        future_event(id='manual-1', schedule_info=None, scouters=['Bob']),
-        dbb_event(12, scouters=['Alice'])])
+        future_event(id='manual-1', schedule_info=None, scouters=['Carol'])])
 
-    sync_module.sync('database')
+    assert sync_module.sync('database') is True
 
-    stored = {ev.id: ev for ev in sync_env.database.handler().list_events()}
-    assert set(stored) == {'manual-created-before-import', 'manual-1', '2030_100_12'}
-    assert stored['manual-1'].schedule_info is None
-    assert stored['2030_100_12'].schedule_info == {
-        'match_id': '1012', 'league_id': str(LEAGUE_ID)}
-    assert sync_env.database.invited['manual-1'] == {'Bob': True}
-    assert sync_env.database.invited['2030_100_12'] == {'Alice': True}
-    assert sync_env.database.state['calendar_import']
-    assert [r.get_vobject_instance().vevent.uid.value for r in sync_env.calendar.added] == [
-        'manual-created-before-import']
-    assert all(
-        r.save_calls == [] for r in sync_env.calendar.get_events()
-        if r not in sync_env.calendar.added)
+    (resource,) = sync_env.calendar.added
+    vevent = resource.get_vobject_instance().vevent
+    assert [str(a.value) for a in attendees(vevent)] == ['mailto:carol@example.com']
+    assert vevent.organizer.value == 'mailto:scout@example.com'
 
 
-def test_first_sync_without_calendar_aborts_before_schedule_download(sync_env):
-    sync_env.database.state.clear()
-    sync_env.calendar_available = False
+def test_scouter_without_email_is_not_marked_invited(sync_env):
+    sync_env.database.scouters.append({'name': 'Guest', 'email': None, 'active': True})
+    sync_env.database.handler().add_events([
+        future_event(id='manual-1', schedule_info=None, scouters=['Alice', 'Guest'])])
+
+    assert sync_module.sync('database') is True
+
+    assert sync_env.database.invited['manual-1'] == {'Alice': True, 'Guest': False}
+
+
+def test_schedule_sync_without_leagues_skips_download_and_updates_calendar(
+        sync_env, caplog):
+    db = sync_env.database
+    db.schedule_leagues = []
+    db.handler().add_events([dbb_event(12, scouters=['Alice'])])
+
+    with caplog.at_level(logging.WARNING):
+        assert sync_module.sync('schedule') is True
+
+    assert 'no schedule leagues in the database' in caplog.text
+    assert sync_env.requested_urls == []
+    assert set(db.events) == {'2030_100_12'}
+    assert set(calendar_events(sync_env.calendar)) == {'2030_100_12'}
+
+
+def test_schedule_sync_uses_league_name_and_arenas_from_database(sync_env):
+    sync_env.database.schedule_leagues[0]['name'] = 'BBL Pokal'
+    sync_env.database.arenas = {'1': 'Ratiopharm Arena'}
     sync_env.responses = dbb_responses([dbb_match(12)])
 
-    with pytest.raises(RuntimeError, match='Initial import'):
-        sync_module.sync('schedule')
+    sync_module.sync('schedule')
 
-    assert sync_env.database.events == {}
-    assert sync_env.database.state == {}
-    assert sync_env.requested_urls == []
+    stored = sync_env.database.events['2030_100_12']
+    assert stored.league == 'BBL Pokal'
+    assert stored.location == 'Ratiopharm Arena'
+    assert stored.schedule_info == {
+        'match_id': '1012', 'league_id': str(LEAGUE_ID), 'schedule_league_id': 1}
 
 
 def test_schedule_sync_updates_database_and_calendar(sync_env):
@@ -743,6 +806,22 @@ def test_schedule_sync_keeps_events_of_failed_downloads(sync_env):
 
     assert set(db.events) == {'2030_100_12', '2030_100_13'}
     assert set(calendar_events(sync_env.calendar)) == {'2030_100_12', '2030_100_13'}
+
+
+def test_schedule_sync_treats_missing_match_list_as_failed_download(sync_env, caplog):
+    db = sync_env.database
+    db.handler().add_events([dbb_event(12, scouters=['Alice'])], invited=True)
+    seed_calendar(sync_env.calendar, db.handler().list_events())
+    sync_env.responses = {
+        f'{API_URL}/competition/spielplan/id/{LEAGUE_ID}': FakeResponse(
+            {'data': {'matches': None}})}
+
+    with caplog.at_level(logging.WARNING):
+        assert sync_module.sync('schedule') is True
+
+    assert set(db.events) == {'2030_100_12'}
+    assert db.events['2030_100_12'].scouters == ['Alice']
+    assert 'Can not read schedule for league BBL' in caplog.text
 
 
 def test_sync_without_calendar_updates_database_and_catches_up_later(sync_env, caplog):
