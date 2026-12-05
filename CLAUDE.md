@@ -10,6 +10,7 @@
 - The UI displays the list of games and also allows editing and manually adding games
 - For games from the DBB schedule only assigning scouters is allowed, for manually created games all properties can be edited.
 - The edits from the UI are stored in the database and then pushed to the calendar, the scouters are added as attendants in the calendar events.
+- This is just a small private project with a very limited number of users.
 
 ## Migration scope
 
@@ -59,7 +60,7 @@
 ## Implementation conventions
 
 - Keep changes focused and preserve the existing public entry points and configuration keys.
-- Use the informal "du" form for German text in the UI; avoid formal "Sie" phrasing.
+- Use the informal "du" form for German text in the UI
 - Use the existing module-level logging style and explicit UTF-8 for JSON/file I/O.
 - Preserve timezone-aware `arrow` values and the configured timezone when creating or parsing events.
 - When changing event fields or serialization, review all `Event.from_*` and `Event.as_*` conversions, the `DatabaseHandler` schema and queries, plus the database and calendar diffing in `sync()`.

@@ -277,15 +277,41 @@ mariadb-dump --single-transaction <database name> > scout_sync_backup.sql
 The test suite uses an in-memory fake of the database. The tests in
 [tests/test_database.py](tests/test_database.py) run against a real MariaDB if the
 `TEST_DATABASE_*` variables are set. They drop all tables of that database, so the database
-name must contain `test`. A local test database can be started for example with a container:
+name must contain `test`; never point them at the production database. A local MariaDB server
+is enough.
+
+On Debian or Ubuntu, install the server package and create a test database and user:
+
+```bash
+sudo apt install mariadb-server
+```
+
+```bash
+sudo mariadb -e "CREATE DATABASE scout_sync_test; CREATE USER 'scout'@'127.0.0.1' IDENTIFIED BY 'test-password'; GRANT ALL ON scout_sync_test.* TO 'scout'@'127.0.0.1'"
+```
+
+The package starts the server at boot, listening only on 127.0.0.1. To run it only when
+needed, disable the autostart with `sudo systemctl disable --now mariadb` and start it with
+`sudo systemctl start mariadb` before testing.
+
+To test with the exact MariaDB version of the production server, start a container instead,
+with `11.4` replaced by that version (with Podman, replace `docker` by `podman` and the image
+by `docker.io/library/mariadb:<version>`):
 
 ```bash
 docker run --rm -d --name scout-sync-test-db -p 127.0.0.1:3306:3306 -e MARIADB_RANDOM_ROOT_PASSWORD=1 -e MARIADB_DATABASE=scout_sync_test -e MARIADB_USER=scout -e MARIADB_PASSWORD=test-password mariadb:11.4
 ```
 
+Then run the database tests:
+
 ```bash
 TEST_DATABASE_HOST=127.0.0.1 TEST_DATABASE_USER=scout TEST_DATABASE_PASSWORD=test-password TEST_DATABASE_NAME=scout_sync_test python -m pytest tests/test_database.py
 ```
+
+The same server can also hold a separate development database for running the app locally:
+create a second database and user as above (for example `scout_sync_dev`), set them in the
+`[DATABASE]` section or the `DATABASE_*` variables and continue with
+[Setting up a new database](#setting-up-a-new-database).
 
 ## App layout
 
