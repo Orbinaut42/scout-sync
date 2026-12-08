@@ -1,139 +1,90 @@
 import pytest
 
 import scout_sync.scan_leagues as scan_leagues
-from scout_sync.config import Config, config
 
 
-LEAGUES_CSV = (
-    'league_name,league_id,team_permanent_id,team_season_id\n'
-    'BBL,55802,163079,\n'
-    'Season Team,12345,,99999\n')
+def team(team_id, name, team_permanent_id, **overrides):
+    values = {
+        'id': team_id,
+        'name': name,
+        'team_permanent_id': team_permanent_id,
+        'verband_ids': [100],
+        'ligatyp_ids': [],
+        'akg_geschlecht_ids': ['2_1'],
+        'altersklasse_ids': [],
+        'spielklasse_ids': [3],
+        'default_required_scouters': 2}
+    values.update(overrides)
+    return values
 
 
 @pytest.fixture
-def leagues_file(monkeypatch, tmp_path):
-    path = tmp_path / 'schedule_leagues.csv'
-    path.write_text(LEAGUES_CSV, encoding='utf-8')
-    monkeypatch.setattr(
-        type(config), 'schedule_leagues_file', property(lambda _: str(path)))
-    return path
-
-
-def test_schedule_leagues_reads_csv(leagues_file):
-    assert config.schedule_leagues == [
-        {
-            'league_name': 'BBL',
-            'league_id': 55802,
-            'team_permanent_id': 163079,
-            'team_season_id': None},
-        {
-            'league_name': 'Season Team',
-            'league_id': 12345,
-            'team_permanent_id': None,
-            'team_season_id': 99999}]
-
-
-def test_schedule_leagues_returns_none_for_missing_file(leagues_file):
-    leagues_file.unlink()
-
-    assert config.schedule_leagues is None
-
-
-def test_scan_leagues_merges_common_and_team_params(tmp_path):
-    config_path = tmp_path / 'test.cfg'
-    config_path.write_text(
-        '[COMMON]\n'
-        'schedule_leagues_file = leagues.csv\n'
-        '[GOOGLE_API]\n'
-        '[CALDAV]\n'
-        '[SCAN_LEAGUES]\n'
-        'token = 0\n'
-        'verbandIds = [100]\n'
-        '[SCAN_LEAGUES:NBBL Ulm]\n'
-        'teamPermanentId = 163292\n'
-        'verbandIds = [200]\n'
-        'akgGeschlechtIds = ["2_1"]\n'
-        '[SCHEDULE_ARENAS]\n'
-        '106934 = Arena\n',
-        encoding='utf-8')
-
-    test_config = Config(str(config_path))
-
-    assert test_config.scan_leagues == {
-        'NBBL Ulm': {
-            'token': 0,
-            'verbandIds': [200],
-            'teamPermanentId': 163292,
-            'akgGeschlechtIds': ['2_1']}}
-    assert test_config.schedule_leagues_file == str(tmp_path / 'leagues.csv')
-
-
-def test_append_schedule_leagues_keeps_existing_leagues(leagues_file):
-    scan_leagues._append_schedule_leagues({
-        'NBBL Ulm': {
-            'team_permanent_id': 163292,
-            'league_ids': [56103, 56703]}})
-
-    assert leagues_file.read_text(encoding='utf-8') == (
-        LEAGUES_CSV
-        + 'NBBL Ulm,56103,163292,\n'
-        + 'NBBL Ulm,56703,163292,\n')
-
-
-def test_append_schedule_leagues_does_not_duplicate_leagues(leagues_file):
-    scan_leagues._append_schedule_leagues({
-        'Renamed BBL': {
-            'team_permanent_id': 163079,
-            'league_ids': [55802, 55802]}})
-
-    assert leagues_file.read_text(encoding='utf-8') == LEAGUES_CSV
-
-
-def test_append_schedule_leagues_handles_missing_trailing_newline(
-        leagues_file):
-    leagues_file.write_text(LEAGUES_CSV.rstrip('\n'), encoding='utf-8')
-
-    scan_leagues._append_schedule_leagues({
-        'NBBL Ulm': {
-            'team_permanent_id': 163292,
-            'league_ids': [56103]}})
-
-    assert leagues_file.read_text(encoding='utf-8') == (
-        LEAGUES_CSV + 'NBBL Ulm,56103,163292,\n')
-
-
-def test_append_schedule_leagues_creates_missing_file(leagues_file):
-    leagues_file.unlink()
-
-    scan_leagues._append_schedule_leagues({
-        'NBBL Ulm': {
-            'team_permanent_id': 163292,
-            'league_ids': [56103]}})
-
-    assert leagues_file.read_text(encoding='utf-8') == (
-        'league_name,league_id,team_permanent_id,team_season_id\n'
-        'NBBL Ulm,56103,163292,\n')
-
-
-def test_update_schedule_leagues_writes_scan_results(
-        monkeypatch, leagues_file):
-    monkeypatch.setattr(
-        type(config),
-        'scan_leagues',
-        property(lambda _: {
-            'NBBL Ulm': {
-                'teamPermanentId': 163292,
-                'verbandIds': [100]}}))
-    requested_params = []
+def scan_env(monkeypatch, database):
+    database.settings['scan_token'] = '0'
+    database.teams = [team(1, 'BBL', 163079), team(2, 'NBBL Ulm', 163292)]
+    database.schedule_leagues = [{
+        'id': 1,
+        'name': 'BBL',
+        'league_id': 55802,
+        'team_id': 1,
+        'team_permanent_id': 163079,
+        'team_season_id': None,
+        'required_scouters': 2}]
+    found_leagues = {163079: [55802, 55803], 163292: [56103, 56103]}
+    requests = []
 
     def find_team_leagues(session, params, team_permanent_id):
-        requested_params.append((params, team_permanent_id))
-        return [56103]
+        requests.append((params, team_permanent_id))
+        return found_leagues.get(team_permanent_id, [])
 
+    monkeypatch.setattr(scan_leagues, 'DatabaseHandler', database.handler)
     monkeypatch.setattr(scan_leagues, '_find_team_leagues', find_team_leagues)
+    return {'database': database, 'requests': requests}
+
+
+def test_update_schedule_leagues_sends_team_parameters(scan_env):
+    scan_leagues.update_schedule_leagues()
+
+    assert scan_env['requests'][0] == (
+        {
+            'token': 0,
+            'verbandIds': [100],
+            'ligatypIds': [],
+            'akgGeschlechtIds': ['2_1'],
+            'altersklasseIds': [],
+            'spielklasseIds': [3]},
+        163079)
+    assert [team_permanent_id for _, team_permanent_id in scan_env['requests']] == [
+        163079, 163292]
+
+
+def test_update_schedule_leagues_adds_only_new_leagues(scan_env):
+    scan_leagues.update_schedule_leagues()
+
+    assert [
+        (league['name'], league['league_id'], league['team_id'], league['required_scouters'])
+        for league in scan_env['database'].schedule_leagues] == [
+        ('BBL', 55802, 1, 2),
+        ('BBL', 55803, 1, 2),
+        ('NBBL Ulm', 56103, 2, 2)]
+
+
+def test_update_schedule_leagues_keeps_text_token_and_skips_teams_without_id(scan_env):
+    scan_env['database'].settings['scan_token'] = 'abc'
+    scan_env['database'].teams.append(team(3, 'Season Team', None))
 
     scan_leagues.update_schedule_leagues()
 
-    assert requested_params == [({'verbandIds': [100]}, 163292)]
-    assert leagues_file.read_text(encoding='utf-8') == (
-        LEAGUES_CSV + 'NBBL Ulm,56103,163292,\n')
+    assert [params['token'] for params, _ in scan_env['requests']] == ['abc', 'abc']
+    assert [team_permanent_id for _, team_permanent_id in scan_env['requests']] == [
+        163079, 163292]
+
+
+def test_update_schedule_leagues_without_new_leagues_writes_nothing(scan_env, monkeypatch):
+    monkeypatch.setattr(
+        scan_leagues, '_find_team_leagues', lambda session, params, team_id: [])
+    stored = list(scan_env['database'].schedule_leagues)
+
+    scan_leagues.update_schedule_leagues()
+
+    assert scan_env['database'].schedule_leagues == stored

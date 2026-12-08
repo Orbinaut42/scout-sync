@@ -1,19 +1,15 @@
-import json
+import logging
 import re
 
+import arrow
+import pytest
 from werkzeug.datastructures import MultiDict
 
 import scout_sync.app.app as app_module
 from scout_sync.config import config
 
 
-def write_cache(cache_file, events):
-    cache_file.write_text(
-        json.dumps(events, ensure_ascii=False),
-        encoding='utf8')
-
-
-def cached_events():
+def stored_events():
     return [
         {
             'id': 'manual-late',
@@ -34,7 +30,7 @@ def cached_events():
 
 
 def test_page_and_fragments_render_sorted_escaped_and_locked(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
     client = app_env['client']
 
     page = client.get('/list')
@@ -46,6 +42,7 @@ def test_page_and_fragments_render_sorted_escaped_and_locked(app_env):
 
     assert page.status_code == 200
     page_body = page.get_data(as_text=True)
+    assert '<title>Scouting Test</title>' in page_body
     assert 'bootstrap-5.3.3.min.css' in page_body
     assert 'htmx-2.0.4.min.js' in page_body
     assert 'toast.js' in page_body
@@ -125,7 +122,7 @@ def test_page_and_fragments_render_sorted_escaped_and_locked(app_env):
     assert dbb_row.count('name="events[dbb-early][scouters]"') == 3
 
 
-def test_empty_cache_feedback_targets_footer(app_env):
+def test_empty_database_feedback_targets_footer(app_env):
     response = app_env['client'].get('/list/events')
     body = response.get_data(as_text=True)
 
@@ -179,7 +176,7 @@ def submit_data(password='secret', date='2026-08-10'):
 def test_submit_creates_event_and_enqueues_once(app_env):
     response = app_env['client'].post('/list/edit', data=submit_data())
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     body = response.get_data(as_text=True)
     assert response.status_code == 200
     assert response.headers['HX-Trigger-After-Swap'] == 'edit-mode-saved'
@@ -190,14 +187,11 @@ def test_submit_creates_event_and_enqueues_once(app_env):
     assert saved[0]['id'] == 'manual-submit'
     assert saved[0]['scouters'] == ['Alice']
     assert len(app_env['scheduler'].jobs) == 1
-    assert app_env['scheduler'].jobs[0][0] == (app_module.sync,)
-    assert app_env['scheduler'].jobs[0][1] == {'kwargs': {'source': 'cache'}}
+    assert app_env['scheduler'].jobs[0][0] == (app_module._sync_job,)
+    assert app_env['scheduler'].jobs[0][1] == {'kwargs': {'source': 'database'}}
 
 
 def test_wrong_password_keeps_feedback_target_and_does_not_write(app_env):
-    original_cache = '[]'
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
-
     response = app_env['client'].post(
         '/list/edit',
         data=submit_data(password='wrong'))
@@ -208,14 +202,12 @@ def test_wrong_password_keeps_feedback_target_and_does_not_write(app_env):
     assert response.headers['HX-Reswap'] == 'outerHTML'
     assert 'Passwort' in response.get_data(as_text=True)
     assert response.get_data(as_text=True).count('id="toastContainer"') == 1
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == []
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
 def test_invalid_date_keeps_feedback_target_and_does_not_write(app_env):
-    original_cache = '[]'
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
-
     response = app_env['client'].post(
         '/list/edit',
         data=submit_data(date='not-a-date'))
@@ -225,21 +217,19 @@ def test_invalid_date_keeps_feedback_target_and_does_not_write(app_env):
     assert response.headers['HX-Reswap'] == 'outerHTML'
     assert 'Fehler beim Speichern' in response.get_data(as_text=True)
     assert response.get_data(as_text=True).count('id="toastContainer"') == 1
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == []
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
 def test_scouters_only_patch_preserves_other_fields_and_schedule_info(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     response = app_env['client'].post(
         '/list/edit',
         data=event_patch('dbb-early', scouters=['Bob']))
 
-    saved = {
-        event['id']: event
-        for event in json.loads(
-            app_env['cache_file'].read_text(encoding='utf8'))}
+    saved = {event['id']: event for event in app_env['database'].json_events()}
     assert response.status_code == 200
     assert saved['dbb-early']['datetime'].startswith('2026-08-05 18:00:00')
     assert saved['dbb-early']['location'] == 'Early Hall'
@@ -253,7 +243,7 @@ def test_scouters_only_patch_preserves_other_fields_and_schedule_info(app_env):
 
 
 def test_empty_scouter_patch_clears_scouters_without_replacing_event(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     response = app_env['client'].post(
         '/list/edit',
@@ -262,10 +252,7 @@ def test_empty_scouter_patch_clears_scouters_without_replacing_event(app_env):
             ('events[manual-late][operation]', 'update'),
             ('events[manual-late][scouters]', '')]))
 
-    saved = {
-        event['id']: event
-        for event in json.loads(
-            app_env['cache_file'].read_text(encoding='utf8'))}
+    saved = {event['id']: event for event in app_env['database'].json_events()}
     assert response.status_code == 200
     assert saved['manual-late']['location'] == '<b>Late</b>'
     assert saved['manual-late']['scouters'] == []
@@ -273,19 +260,19 @@ def test_empty_scouter_patch_clears_scouters_without_replacing_event(app_env):
 
 
 def test_date_only_patch_preserves_existing_time(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     app_env['client'].post(
         '/list/edit',
         data=event_patch('manual-late', date='2026-08-11'))
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     manual_event = next(event for event in saved if event['id'] == 'manual-late')
     assert manual_event['datetime'].startswith('2026-08-11 19:30:00')
 
 
 def test_sequential_disjoint_patches_preserve_both_changes(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     first = app_env['client'].post(
         '/list/edit',
@@ -294,7 +281,7 @@ def test_sequential_disjoint_patches_preserve_both_changes(app_env):
         '/list/edit',
         data=event_patch('manual-late', league='Updated League'))
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     manual_event = next(event for event in saved if event['id'] == 'manual-late')
     assert first.status_code == 200
     assert second.status_code == 200
@@ -304,7 +291,7 @@ def test_sequential_disjoint_patches_preserve_both_changes(app_env):
 
 
 def test_same_field_patches_use_last_write_wins(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     app_env['client'].post(
         '/list/edit',
@@ -313,53 +300,52 @@ def test_same_field_patches_use_last_write_wins(app_env):
         '/list/edit',
         data=event_patch('manual-late', opponent='Second Opponent'))
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     manual_event = next(event for event in saved if event['id'] == 'manual-late')
     assert manual_event['opponent'] == 'Second Opponent'
 
 
 def test_omitted_events_are_not_deleted(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     app_env['client'].post(
         '/list/edit',
         data=event_patch('manual-late', location='Updated Hall'))
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     assert {event['id'] for event in saved} == {'manual-late', 'dbb-early'}
 
 
 def test_explicit_manual_delete_removes_only_that_event(app_env):
-    write_cache(app_env['cache_file'], cached_events())
+    app_env['database'].store_json(stored_events())
 
     response = app_env['client'].post(
         '/list/edit',
         data=event_patch('manual-late', operation='delete'))
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     assert response.status_code == 200
     assert [event['id'] for event in saved] == ['dbb-early']
     assert len(app_env['scheduler'].jobs) == 1
 
 
 def test_delete_of_missing_event_is_idempotent(app_env):
-    app_env['cache_file'].write_text(
-        json.dumps([cached_events()[1]], ensure_ascii=False),
-        encoding='utf8')
-    current_cache = app_env['cache_file'].read_text(encoding='utf8')
+    app_env['database'].store_json([stored_events()[1]])
+    current_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
         data=event_patch('manual-late', operation='delete'))
 
     assert response.status_code == 200
-    assert app_env['cache_file'].read_text(encoding='utf8') == current_cache
+    assert app_env['database'].json_events() == current_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
 def test_update_of_missing_event_returns_reload_feedback_without_write(app_env):
-    original_cache = json.dumps([cached_events()[1]], ensure_ascii=False)
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
+    app_env['database'].store_json([stored_events()[1]])
+    original_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
@@ -367,13 +353,14 @@ def test_update_of_missing_event_returns_reload_feedback_without_write(app_env):
 
     assert response.status_code == 200
     assert 'gelöscht' in response.get_data(as_text=True)
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == original_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
 def test_schedule_event_fields_cannot_be_changed_by_request(app_env):
-    original_cache = json.dumps(cached_events(), ensure_ascii=False)
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
+    app_env['database'].store_json(stored_events())
+    original_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
@@ -381,13 +368,14 @@ def test_schedule_event_fields_cannot_be_changed_by_request(app_env):
 
     assert response.status_code == 200
     assert 'Fehler beim Speichern' in response.get_data(as_text=True)
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == original_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
 def test_schedule_event_cannot_be_deleted_by_request(app_env):
-    original_cache = json.dumps(cached_events(), ensure_ascii=False)
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
+    app_env['database'].store_json(stored_events())
+    original_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
@@ -395,7 +383,8 @@ def test_schedule_event_cannot_be_deleted_by_request(app_env):
 
     assert response.status_code == 200
     assert 'Fehler beim Speichern' in response.get_data(as_text=True)
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == original_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
@@ -407,15 +396,15 @@ def test_new_event_without_scouters_uses_empty_list(app_env):
             operation='create',
             date='2026-08-10'))
 
-    saved = json.loads(app_env['cache_file'].read_text(encoding='utf8'))
+    saved = app_env['database'].json_events()
     assert response.status_code == 200
     assert saved[0]['id'] == 'manual-empty'
     assert saved[0]['scouters'] == []
 
 
 def test_unknown_scouter_rejects_entire_patch(app_env):
-    original_cache = json.dumps(cached_events(), ensure_ascii=False)
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
+    app_env['database'].store_json(stored_events())
+    original_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
@@ -423,13 +412,14 @@ def test_unknown_scouter_rejects_entire_patch(app_env):
 
     assert response.status_code == 200
     assert 'Fehler beim Speichern' in response.get_data(as_text=True)
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == original_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
-def test_unknown_patch_field_rejects_without_deleting_cached_events(app_env):
-    original_cache = json.dumps(cached_events(), ensure_ascii=False)
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
+def test_unknown_patch_field_rejects_without_deleting_stored_events(app_env):
+    app_env['database'].store_json(stored_events())
+    original_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
@@ -440,13 +430,14 @@ def test_unknown_patch_field_rejects_without_deleting_cached_events(app_env):
 
     assert response.status_code == 200
     assert 'Fehler beim Speichern' in response.get_data(as_text=True)
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == original_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
 def test_noop_patch_does_not_write_or_enqueue(app_env):
-    original_cache = json.dumps(cached_events(), ensure_ascii=False)
-    app_env['cache_file'].write_text(original_cache, encoding='utf8')
+    app_env['database'].store_json(stored_events())
+    original_events = app_env['database'].json_events()
 
     response = app_env['client'].post(
         '/list/edit',
@@ -454,7 +445,8 @@ def test_noop_patch_does_not_write_or_enqueue(app_env):
 
     assert response.status_code == 200
     assert 'keine Änderungen' in response.get_data(as_text=True)
-    assert app_env['cache_file'].read_text(encoding='utf8') == original_cache
+    assert app_env['database'].json_events() == original_events
+    assert app_env['database'].writes == []
     assert app_env['scheduler'].jobs == []
 
 
@@ -476,7 +468,7 @@ def test_app_startup_schedules_sync_and_league_scan_jobs(app_env, monkeypatch):
     app_module.app_startup()
 
     jobs = {kwargs['id']: (args, kwargs) for args, kwargs in app_env['scheduler'].jobs}
-    assert jobs['schedule-sync'][0] == (app_module.sync, 'interval')
+    assert jobs['schedule-sync'][0] == (app_module._sync_job, 'interval')
     assert jobs['schedule-sync'][1]['minutes'] == 60
     assert jobs['scan-leagues'][0] == (
         app_module.update_schedule_leagues, 'interval')
@@ -492,3 +484,118 @@ def test_app_startup_skips_league_scan_job_without_interval(
     app_module.app_startup()
 
     assert app_env['scheduler'].jobs == []
+
+
+def test_database_error_shows_feedback_in_view_and_editor(app_env):
+    app_env['database'].available = False
+    client = app_env['client']
+
+    events = client.get('/list/events')
+    editor = client.get('/list/edit')
+
+    for response in (events, editor):
+        body = response.get_data(as_text=True)
+        assert response.status_code == 200
+        assert 'Die Spieltermine konnten nicht geladen werden.' in body
+        assert 'class="toast show text-bg-danger"' in body
+        assert body.count('id="toastContainer"') == 1
+    assert 'noch keine Spieltermine' not in events.get_data(as_text=True)
+
+
+def test_database_error_on_submit_returns_feedback_without_enqueue(app_env):
+    app_env['database'].available = False
+
+    response = app_env['client'].post('/list/edit', data=submit_data())
+
+    assert response.status_code == 200
+    assert response.headers['HX-Retarget'] == '#toastContainer'
+    assert 'Fehler beim Speichern' in response.get_data(as_text=True)
+    assert app_env['scheduler'].jobs == []
+
+
+def test_scouter_patch_keeps_invitation_state_of_unchanged_scouters(app_env):
+    app_env['database'].store_json(stored_events(), invited=True)
+
+    app_env['client'].post(
+        '/list/edit',
+        data=event_patch('dbb-early', scouters=['Alice', 'Bob']))
+
+    assert app_env['database'].events['dbb-early'].scouters == ['Alice', 'Bob']
+    assert app_env['database'].invited['dbb-early'] == {'Alice': True, 'Bob': False}
+
+
+def test_sync_job_without_errors_schedules_no_retry(app_env, monkeypatch):
+    sources = []
+    monkeypatch.setattr(app_module, 'sync', lambda source: sources.append(source) or True)
+
+    app_module._sync_job('schedule')
+
+    assert sources == ['schedule']
+    assert app_env['scheduler'].jobs == []
+
+
+@pytest.mark.parametrize('result', [False, RuntimeError('database not available')])
+def test_failed_sync_job_schedules_calendar_retry(app_env, monkeypatch, caplog, result):
+    def failing_sync(source):
+        if isinstance(result, Exception):
+            raise result
+
+        return result
+
+    monkeypatch.setattr(app_module, 'sync', failing_sync)
+    monkeypatch.setattr(type(config), 'calendar_retry_interval', property(lambda _: 7))
+    before = arrow.now()
+
+    with caplog.at_level(logging.WARNING):
+        app_module._sync_job('schedule')
+
+    (args, kwargs), = app_env['scheduler'].jobs
+    assert args == (app_module._sync_job, 'date')
+    assert kwargs['kwargs'] == {'source': 'database'}
+    assert kwargs['id'] == 'calendar-retry'
+    assert kwargs['replace_existing'] is True
+    assert kwargs['misfire_grace_time'] is None
+    assert before.shift(minutes=7) <= arrow.get(kwargs['run_date']) <= arrow.now().shift(minutes=7)
+    assert 'Calendar sync is repeated in 7 minutes' in caplog.text
+
+
+def test_calendar_retry_repeats_until_sync_succeeds(app_env, monkeypatch):
+    results = iter([False, False, True])
+    monkeypatch.setattr(app_module, 'sync', lambda source: next(results))
+
+    app_module._sync_job('database')
+    for _ in range(2):
+        args, kwargs = app_env['scheduler'].jobs[-1]
+        args[0](**kwargs['kwargs'])
+
+    assert len(app_env['scheduler'].jobs) == 2
+    assert all(kwargs['id'] == 'calendar-retry' for _, kwargs in app_env['scheduler'].jobs)
+
+
+def test_missing_submit_password_rejects_every_password(app_env):
+    del app_env['database'].settings['submit_pw']
+
+    response = app_env['client'].post('/list/edit', data=submit_data())
+
+    assert response.headers['HX-Retarget'] == '#toastContainer'
+    assert 'Passwort falsch.' in response.get_data(as_text=True)
+    assert app_env['database'].writes == []
+    assert app_env['scheduler'].jobs == []
+
+
+def test_editor_offers_active_and_assigned_scouters(app_env):
+    app_env['database'].scouters = [
+        {'name': 'Alice', 'email': 'alice@example.com', 'active': True},
+        {'name': 'Bob', 'email': 'bob@example.com', 'active': False},
+        {'name': 'Carol', 'email': None, 'active': False}]
+    app_env['database'].store_json(stored_events()[:1])
+    client = app_env['client']
+
+    editor = client.get('/list/edit').get_data(as_text=True)
+    new_row = client.get('/list/edit/row').get_data(as_text=True)
+
+    assert 'value="Alice"' in editor
+    assert 'value="Bob" selected' in editor
+    assert 'value="Carol"' not in editor
+    assert 'value="Alice"' in new_row
+    assert 'value="Bob"' not in new_row

@@ -2,26 +2,19 @@
 log_file = scout_sync.log
 timezone = Europe/Berlin
 
-# web page title
-title = Scouting 2024/25
-
 # the port on which the app should listen
 port = 8000
 
 # timeout for requests to the schedules API
 schedule_request_timeout = 20
 
-# events cache file name
-web_cache_file = events.json.cache
-
-# CSV file with the leagues to read from the DBB schedule, relative to the config directory
-schedule_leagues_file = schedule_leagues.csv
-
-# Password for submitting from the webpage
-submit_pw =
-
 # calendar backend: google or caldav
 calendar_backend = caldav
+
+# key for the passwords stored encrypted in the database, generate one with
+# python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# empty: read from the environment variable SECRET_KEY
+secret_key =
 
 [GOOGLE_API]
 # Google API authentication information (to be passed to google.oauth2 credentials)
@@ -33,38 +26,23 @@ service_account_info =
 # dont use calendar id 'primary' with service account authentication
 id =
 
-[CALDAV]
-# CalDAV server URL
-url =
-# Name of the calendar on the CalDAV server
-calendar_name =
-# Username for CalDAV authentication
-username =
-# Password for CalDAV authentication
+[DATABASE]
+# MariaDB database storing the events and settings (web page title, scouters, teams,
+# schedule leagues, arenas, CalDAV connection, submit password), the tables are created with
+# python -m scout_sync.sync --init-database
+# empty values are read from the environment variables DATABASE_HOST (default: localhost),
+# DATABASE_PORT (default: 3306), DATABASE_USER, DATABASE_PASSWORD and DATABASE_NAME
+host =
+port =
+user =
 password =
-
-[SCAN_LEAGUES]
-# DBB league list request parameters (JSON values) used for all teams
-token = 0
-verbandIds = []
-ligatypIds = []
-
-[SCAN_LEAGUES:Team name]
-# teamPermanentId of the team and additional league list request parameters
-teamPermanentId =
-akgGeschlechtIds = []
-altersklasseIds = []
-spielklasseIds = []
-
-[SCHEDULE_ARENAS]
-# arena id = Name
-
-[EMAILS]
-# Name = e@mail.com
+name =
 
 [SYNC_JOB]
 # interval for updating the calender from the schedule in minutes
 interval = 60
+# delay in minutes before a failed calendar update is repeated
+calendar_retry_interval = 5
 
 [SCAN_LEAGUES_JOB]
 # interval for scanning the DBB database for new leagues of the teams in minutes
